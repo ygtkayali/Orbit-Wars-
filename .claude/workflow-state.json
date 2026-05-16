@@ -1,0 +1,10 @@
+{
+  "phase": "none",
+  "active_skill": "none",
+  "skill_entered": false,
+  "gate_status": "none",
+  "approved_scope": [],
+  "verification_required": false,
+  "verification_done": false,
+  "state_set_at": null
+}
