@@ -186,8 +186,11 @@ def threat_level(planet, enemy_fleets, planet_by_id):
     return total_inbound - projected_garrison
 
 
+PROD_VALUE_EXP = 1.5
+
+
 def planet_value(planet, turns_remaining):
-    return planet.production * turns_remaining
+    return planet.production ** PROD_VALUE_EXP * turns_remaining
 
 
 def surplus_ships(planet, retention_floor):
