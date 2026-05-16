@@ -186,8 +186,11 @@ def threat_level(planet, enemy_fleets, planet_by_id):
     return total_inbound - projected_garrison
 
 
+PROD_VALUE_EXP = 1.5
+
+
 def planet_value(planet, turns_remaining):
-    return planet.production * turns_remaining
+    return planet.production ** PROD_VALUE_EXP * turns_remaining
 
 
 def surplus_ships(planet, retention_floor):
@@ -226,10 +229,6 @@ MID_END     = 350
 OPENING_END = 40
 MAX_SOURCE_CANDIDATES = 8
 MAX_TARGET_INTENTS    = 8
-
-# MIN_FLEET_ORBITING    = 20    # shelved: minimum-effective-launch-sizing
-# MIN_FLEET_LONG_TRAVEL = 10
-# LONG_TRAVEL_THRESHOLD = 15
 
 
 @dataclass
@@ -282,13 +281,15 @@ def _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned
     future_strength = _target_future_strength(target, travel_turns)
     friendly_help   = _target_help(target.id, friendly_inbound, planned_support)
     enemy_pressure  = _target_enemy_pressure(target.id, enemy_inbound, enemy_awareness)
-    return max(1, future_strength + enemy_pressure - friendly_help + 1)
+    return max(0, future_strength + enemy_pressure - friendly_help + 1)
 
 
 def _capture_option(target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness):
     dist = distance(src.x, src.y, target.x, target.y)
     travel_turns = travel_time(available, dist)
     needed = _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support, enemy_awareness)
+    if needed == 0:
+        return None
     for _ in range(8):
         if needed > available:
             return None
@@ -369,12 +370,6 @@ def select_target_intents(gs, targets, retention_floor, priority, enemy_awarenes
             if option is None:
                 continue
             needed, travel_turns = option
-            # if target.id in gs.orbiting_planet_ids:          # shelved: minimum-effective-launch-sizing
-            #     needed = max(needed, MIN_FLEET_ORBITING)
-            # elif travel_turns > LONG_TRAVEL_THRESHOLD:
-            #     needed = max(needed, MIN_FLEET_LONG_TRAVEL)
-            # if needed > available:
-            #     continue
             score = _target_score(target, src, needed, travel_turns, gs, source_threat, enemy_awareness)
             options.append(TargetOption(src.id, target.id, needed, score, priority))
 
