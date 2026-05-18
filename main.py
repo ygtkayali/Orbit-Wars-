@@ -311,13 +311,17 @@ def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, an
             root = math.sqrt(disc)
             t_near = (-b - root) * 0.5
             t_far  = (-b + root) * 0.5
-            t_intersect = t_far if t_near < 0.0 else t_near
-            if t_intersect <= 0.0:
-                continue                    # orbit is behind the fleet
-            eta   = t_intersect / fleet_speed(fleet.ships)
-            theta = math.atan2(target.y - SUN_Y, target.x - SUN_X) + angular_velocity * eta
-            to_tx = SUN_X + orb_r * math.cos(theta) - fleet.x
-            to_ty = SUN_Y + orb_r * math.sin(theta) - fleet.y
+            if t_near < 0.0:
+                if t_far <= 0.0:
+                    continue                # orbit entirely behind the fleet
+                # fleet inside orbital shell — use current planet position
+            else:
+                if t_near <= 0.0:
+                    continue
+                eta   = t_near / fleet_speed(fleet.ships)
+                theta = math.atan2(target.y - SUN_Y, target.x - SUN_X) + angular_velocity * eta
+                to_tx = SUN_X + orb_r * math.cos(theta) - fleet.x
+                to_ty = SUN_Y + orb_r * math.sin(theta) - fleet.y
         if to_tx * dx + to_ty * dy <= 0:
             continue
         if abs(to_tx * dy - to_ty * dx) < target.radius:
@@ -355,8 +359,9 @@ EARLY_END   = 100
 MID_END     = 350
 OPENING_END           = 40
 MAX_INBOUND_ETA       = 80
-RETENTION_PROD_FACTOR = 2
+RETENTION_PROD_FACTOR         = 2
 HOLD_HALFLIFE         = 35.0
+HOLD_HALFLIFE_EARLY   = 20.0
 LOCAL_STRIKE_GROUP_SIZE = 5
 LOCAL_STRIKE_CANDIDATES = 7
 LOCAL_STRIKE_FINISH_PLANETS = 4
@@ -371,6 +376,10 @@ DEFENSIVE_THREAT_COUNT = 2
 DEFENSIVE_HARD_THREAT_COUNT = 3
 DEFENSIVE_ENEMY_FLEET_RATIO  = 1.25
 TARGET_CHECK_LIMIT     = 3
+ORBITAL_BUFFER_MULT_EARLY = 2.5   # ships multiplier for orbiting targets in early game
+ORBITAL_BUFFER_MULT_MID   = 1.8
+ORBITAL_BUFFER_MULT_LATE  = 1.3
+ORBITAL_BUFFER_AV_REF     = 0.025  # reference angular velocity for scaling (rad/turn)
 
 
 @dataclass
@@ -540,6 +549,13 @@ def _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned
     return max(0, future_strength + enemy_pressure - friendly_help + 1)
 
 
+def _orbital_buffer_mult(stage, angular_velocity):
+    base = {"early": ORBITAL_BUFFER_MULT_EARLY,
+            "mid":   ORBITAL_BUFFER_MULT_MID}.get(stage, ORBITAL_BUFFER_MULT_LATE)
+    av_scale = min(1.0, abs(angular_velocity) / ORBITAL_BUFFER_AV_REF)
+    return 1.0 + (base - 1.0) * av_scale
+
+
 def _capture_option(target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness, gs):
     travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
                                           gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
@@ -570,7 +586,8 @@ def _source_reserve(src, retention_floor, retention_mult, gs):
     req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     garrison_reserve = max(0.0, req - already)
-    base = max(retention_floor * min(retention_mult, 1.0), src.production * RETENTION_PROD_FACTOR)
+    prod_factor = RETENTION_PROD_FACTOR if gs.turn < OPENING_END else RETENTION_PROD_FACTOR
+    base = max(retention_floor * min(retention_mult, 1.0), src.production * prod_factor)
     return max(base, garrison_reserve)
 
 
@@ -686,7 +703,8 @@ def score_target(target, src, available, gs, stage):
     useful_turns  = max(0, gs.turns_remaining - travel_turns)
     if stage == "late" and useful_turns <= 0:
         return -1e9
-    dist_discount = math.exp(-travel_turns / HOLD_HALFLIFE)
+    halflife      = HOLD_HALFLIFE_EARLY if stage == "early" else HOLD_HALFLIFE
+    dist_discount = math.exp(-travel_turns / halflife)
     owner_factor  = 1.5 if target.owner != -1 else 1.0
     enemy_pressure  = inbound_enemy_ships(target.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     pressure_factor = 1.0 / (1.0 + 0.05 * enemy_pressure)
@@ -867,15 +885,30 @@ def _assignments_late(gs, posture):
 
 def intents_to_moves(intents, gs):
     moves, already_committed = [], {}
+    stage = game_stage(gs)
     for intent in intents:
         src = gs.planet_by_id.get(intent.from_planet_id)
         if src is None: continue
-        angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
-                          gs.planet_by_id, gs.orbiting_planet_ids,
-                          gs.angular_velocity, intent.num_ships)
-        if angle is None: continue
         available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
-        send = int(min(intent.num_ships, available))
+        send_count = intent.num_ships
+        if intent.target_planet_id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0:
+            mult = _orbital_buffer_mult(stage, gs.angular_velocity)
+            buffered = min(available, math.ceil(intent.num_ships * mult))
+            angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
+                              gs.planet_by_id, gs.orbiting_planet_ids,
+                              gs.angular_velocity, buffered)
+            if angle is not None:
+                send_count = buffered
+            else:
+                angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
+                                  gs.planet_by_id, gs.orbiting_planet_ids,
+                                  gs.angular_velocity, intent.num_ships)
+        else:
+            angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
+                              gs.planet_by_id, gs.orbiting_planet_ids,
+                              gs.angular_velocity, intent.num_ships)
+        if angle is None: continue
+        send = int(min(send_count, available))
         if send <= 0: continue
         if intent.priority in ("expand", "attack"):
             target_planet = gs.planet_by_id.get(intent.target_planet_id)

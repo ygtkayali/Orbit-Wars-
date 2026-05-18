@@ -11,14 +11,20 @@ Win% is a secondary metric shown last.
 Usage:
     python test_agent.py
     python test_agent.py --n 20
+    python test_agent.py --n 50 --turns 350
     python test_agent.py --baseline snapshots/v2.py
     python test_agent.py --debug
 """
 
 import argparse
+import importlib.util
+import logging
 import os
 import traceback
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+logging.disable(logging.INFO)
 
 from kaggle_environments import make
 
@@ -27,6 +33,8 @@ DEFAULT_BASELINE = "old_top_agent.py"
 DEFAULT_N        = 25
 SNAPSHOT_TURNS   = [15, 40, 100, 350]  # very early, opening end, early end, mid end
 STALL_THRESHOLD  = 499                 # games at or beyond this turn are stalls
+
+_AGENT_CACHE = {}
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -75,10 +83,53 @@ def _production(step_obj, player_id):
         return -1
 
 
-def run_episode(agents, seed, debug=False):
+def _load_agent(path, slot):
+    """Load an agent file once per worker/slot so game-level state can be reset."""
+    resolved = str(Path(path).resolve())
+    cache_key = (slot, resolved)
+    cached = _AGENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    module_name = f"_orbit_wars_agent_{slot}_{abs(hash(resolved))}"
+    spec = importlib.util.spec_from_file_location(module_name, resolved)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load agent file: {path}")
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    agent_fn = getattr(module, "agent", None)
+    if agent_fn is None:
+        raise RuntimeError(f"Agent file does not define agent(obs): {path}")
+
+    cached = (module, agent_fn)
+    _AGENT_CACHE[cache_key] = cached
+    return cached
+
+
+def _reset_agent_state(module):
+    ledger = getattr(module, "_target_ledger", None)
+    if hasattr(ledger, "clear"):
+        ledger.clear()
+
+
+def run_episode(agent_paths, seed, debug=False, turns=None):
     """Run one episode and return a metrics dict."""
     try:
-        env = make("orbit_wars", configuration={"seed": seed}, debug=debug)
+        modules = []
+        agents = []
+        for slot, path in enumerate(agent_paths):
+            module, agent_fn = _load_agent(path, slot)
+            modules.append(module)
+            agents.append(agent_fn)
+        for module in modules:
+            _reset_agent_state(module)
+
+        configuration = {"seed": seed}
+        if turns is not None:
+            configuration["episodeSteps"] = turns
+
+        env = make("orbit_wars", configuration=configuration, debug=debug)
         env.run(agents)
         all_steps = env.steps
         final     = all_steps[-1]
@@ -161,7 +212,7 @@ def _sfmt(v):
 
 # ── comparison suite ──────────────────────────────────────────────────────────
 
-def suite_compare(baseline, seeds, debug, workers=None):
+def suite_compare(baseline, seeds, debug, workers=None, turns=None):
     wins = losses = draws = errors = 0
 
     # Per-game outcome lists (from new agent's perspective)
@@ -197,11 +248,12 @@ def suite_compare(baseline, seeds, debug, workers=None):
             side_label = "new=P1" if new_is_p1 else "new=P0"
             jobs.append((seed, side_label, agents, new_idx, opp_idx))
 
-    n_workers = workers or os.cpu_count() or 4
-    print(f"\n=== new vs {baseline} (both sides, {len(jobs)} games, {n_workers} workers) ===")
+    n_workers = workers or min(len(jobs), os.cpu_count() or 4)
+    turn_label = f", max {turns} turns" if turns is not None else ""
+    print(f"\n=== new vs {baseline} (both sides, {len(jobs)} games{turn_label}, {n_workers} workers) ===")
 
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
-        futures = [executor.submit(run_episode, agents, seed, debug)
+        futures = [executor.submit(run_episode, agents, seed, debug, turns)
                    for seed, side_label, agents, new_idx, opp_idx in jobs]
 
     for (seed, side_label, agents, new_idx, opp_idx), future in zip(jobs, futures):
@@ -324,6 +376,10 @@ def main():
         "--workers", type=int, default=None,
         help="Parallel workers (default: CPU count)",
     )
+    parser.add_argument(
+        "--turns", type=int, default=None,
+        help="Optional max episode steps for faster metric screening (default: full game)",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.baseline):
@@ -336,7 +392,7 @@ def main():
     print(f"Baseline  : {args.baseline}")
     print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
 
-    suite_compare(args.baseline, seeds, args.debug, args.workers)
+    suite_compare(args.baseline, seeds, args.debug, args.workers, args.turns)
 
 
 if __name__ == "__main__":

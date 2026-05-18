@@ -1,6 +1,6 @@
 import math
-from itertools import combinations
 from dataclasses import dataclass
+from itertools import combinations
 
 from kaggle_environments.envs.orbit_wars.orbit_wars import Planet, Fleet, CENTER, ROTATION_RADIUS_LIMIT
 
@@ -371,6 +371,10 @@ DEFENSIVE_THREAT_COUNT = 2
 DEFENSIVE_HARD_THREAT_COUNT = 3
 DEFENSIVE_ENEMY_FLEET_RATIO  = 1.25
 TARGET_CHECK_LIMIT     = 3
+ORBITAL_BUFFER_MULT_EARLY = 2.5   # ships multiplier for orbiting targets in early game
+ORBITAL_BUFFER_MULT_MID   = 1.8
+ORBITAL_BUFFER_MULT_LATE  = 1.3
+ORBITAL_BUFFER_AV_REF     = 0.03  # reference angular velocity for scaling (rad/turn)
 
 
 @dataclass
@@ -540,6 +544,13 @@ def _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned
     return max(0, future_strength + enemy_pressure - friendly_help + 1)
 
 
+def _orbital_buffer_mult(stage, angular_velocity):
+    base = {"early": ORBITAL_BUFFER_MULT_EARLY,
+            "mid":   ORBITAL_BUFFER_MULT_MID}.get(stage, ORBITAL_BUFFER_MULT_LATE)
+    av_scale = min(1.0, abs(angular_velocity) / ORBITAL_BUFFER_AV_REF)
+    return 1.0 + (base - 1.0) * av_scale
+
+
 def _capture_option(target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness, gs):
     travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
                                           gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
@@ -563,6 +574,9 @@ def _capture_option(target, src, available, friendly_inbound, enemy_inbound, pla
         needed = updated
     if needed > available:
         return None
+    if target.id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0:
+        mult = _orbital_buffer_mult(game_stage(gs), gs.angular_velocity)
+        needed = min(available, math.ceil(needed * mult))
     return needed, travel_turns
 
 
@@ -610,7 +624,6 @@ def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
     for group_size in range(2, min(max_group_size, len(candidates)) + 1):
         valid = []
         for group in combinations(candidates, group_size):
-            # Use full available ships for initial estimate (fastest possible travel)
             slowest_turns = max(
                 intercept_travel_turns(max(1, int(available)), src.x, src.y, target.id,
                                        gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
@@ -627,6 +640,9 @@ def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
                 continue
 
             remaining = math.ceil(needed)
+            if target.id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0:
+                mult = _orbital_buffer_mult(game_stage(gs), gs.angular_velocity)
+                remaining = min(int(total_available), math.ceil(needed * mult))
             allocation = []
             for src, available, _ in sorted(group, key=lambda item: (
                 intercept_travel_turns(max(1, int(item[1])), item[0].x, item[0].y, target.id,
@@ -643,12 +659,14 @@ def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
             if remaining > 0 or len(allocation) < 2:
                 continue
 
-            # Recompute slowest with actual ships sent (fewer ships = slower)
-            actual_slowest = max(
+            arrival_times = [
                 intercept_travel_turns(ships, src.x, src.y, target.id,
                                        gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
                 for src, ships in allocation
-            )
+            ]
+            actual_slowest = max(arrival_times)
+            if target.owner != -1 and actual_slowest - min(arrival_times) > 1:
+                continue  # enemy planet: garrison regrows between waves; wait for tighter window
             adj2 = _race_adjusted_garrison(target, actual_slowest, gs.enemy_fleets, gs.planet_by_id,
                                            gs.orbiting_planet_ids, gs.angular_velocity)
             updated_need = _capture_need(target, actual_slowest, friendly_inbound, enemy_inbound,
