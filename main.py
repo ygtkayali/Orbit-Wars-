@@ -355,13 +355,19 @@ def _refresh_target_ledger(gs):
 RETENTION_EARLY = 0
 RETENTION_MID   = 20
 RETENTION_LATE  = 30
+EARLY_DEFENSE_NET_THRESHOLD = 10  # early: skip defense unless net threat exceeds this
 EARLY_END   = 100
 MID_END     = 350
+OPENING_SAFE_END      = 8    # turns where enemy cannot plausibly threaten home
 OPENING_END           = 40
 MAX_INBOUND_ETA       = 80
-RETENTION_PROD_FACTOR         = 2
+RETENTION_PROD_FACTOR_SAFE    = 0.0  # turns 0–OPENING_SAFE_END: zero production floor
+RETENTION_PROD_FACTOR_OPENING = 1.7  # turns OPENING_SAFE_END–OPENING_END: reduced floor
+RETENTION_PROD_FACTOR         = 2    # turns OPENING_END+: normal floor
 HOLD_HALFLIFE         = 35.0
 HOLD_HALFLIFE_EARLY   = 20.0
+STATIC_BUFFER_MULT_EARLY      = 2.0  # extra ships sent to static high-prod planets in early
+STATIC_BUFFER_PROD_THRESHOLD  = 3    # minimum production to qualify for static buffer
 LOCAL_STRIKE_GROUP_SIZE = 5
 LOCAL_STRIKE_CANDIDATES = 7
 LOCAL_STRIKE_FINISH_PLANETS = 4
@@ -375,10 +381,12 @@ FINISH_AVAILABLE_RATIO = 0.75
 DEFENSIVE_THREAT_COUNT = 2
 DEFENSIVE_HARD_THREAT_COUNT = 3
 DEFENSIVE_ENEMY_FLEET_RATIO  = 1.25
-TARGET_CHECK_LIMIT     = 3
+TARGET_CHECK_LIMIT        = 3
+COUNTER_ATTACK_RADIUS     = 20.0  # fleet within this distance of an enemy planet likely just launched
+COUNTER_ATTACK_FACTOR     = 1.3   # score multiplier for recently-depleted enemy planets
 ORBITAL_BUFFER_MULT_EARLY = 2.5   # ships multiplier for orbiting targets in early game
-ORBITAL_BUFFER_MULT_MID   = 1.8
-ORBITAL_BUFFER_MULT_LATE  = 1.3
+ORBITAL_BUFFER_MULT_MID   = 2.2
+ORBITAL_BUFFER_MULT_LATE  = 1.8
 ORBITAL_BUFFER_AV_REF     = 0.025  # reference angular velocity for scaling (rad/turn)
 
 
@@ -468,11 +476,66 @@ def combat_posture(gs):
 
 
 def plan_assignments(gs):
-    posture = combat_posture(gs)
     stage   = game_stage(gs)
-    if stage == "early": return _assignments_early(gs)
-    if stage == "mid":   return _assignments_mid(gs, posture)
-    return _assignments_late(gs, posture)
+    posture = combat_posture(gs)
+
+    if stage == "early":
+        retention_floor = RETENTION_EARLY
+        retention_mult  = 1.0
+        enemy_awareness = 0.25
+        target_pool     = gs.neutral_planets + gs.enemy_planets
+        priority        = "expand"
+    elif stage == "mid":
+        retention_floor = RETENTION_MID
+        retention_mult  = posture.retention_mult
+        enemy_awareness = 0.5
+        target_pool     = gs.enemy_planets if posture.enemy_only else gs.enemy_planets + gs.neutral_planets
+        priority        = "attack"
+    else:
+        retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
+        retention_mult  = posture.retention_mult
+        enemy_awareness = 1.0
+        target_pool     = gs.enemy_planets
+        priority        = "attack"
+
+    committed = {p.id: 0 for p in gs.my_planets}
+    targeted  = set()
+    intents   = []
+
+    for planet in gs.my_planets:
+        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id,
+                                    gs.orbiting_planet_ids, gs.angular_velocity)
+        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id,
+                                         gs.orbiting_planet_ids, gs.angular_velocity)
+        net = tl - already
+        if net <= 0:
+            continue
+        if stage == "early" and net < EARLY_DEFENSE_NET_THRESHOLD:
+            continue
+        needed = int(net) + 1
+        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+            continue
+        for src in sorted([p for p in gs.my_planets if p.id != planet.id],
+                          key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
+            if needed <= 0:
+                break
+            reserve   = _source_reserve(src, retention_floor, retention_mult, gs)
+            available = src.ships - committed[src.id] - reserve
+            send      = min(available, needed)
+            if send <= 0:
+                continue
+            dist = distance(src.x, src.y, planet.x, planet.y)
+            if travel_time(send, dist) > enemy_eta:
+                break
+            intents.append(Intent(src.id, planet.id, send, "reinforce"))
+            committed[src.id] += send
+            needed -= send
+
+    intents.extend(_source_first_assignments(
+        gs, target_pool, retention_floor, retention_mult,
+        priority, enemy_awareness, committed, targeted, posture,
+    ))
+    return intents
 
 
 def defensive_pressure(gs):
@@ -586,7 +649,15 @@ def _source_reserve(src, retention_floor, retention_mult, gs):
     req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     garrison_reserve = max(0.0, req - already)
-    prod_factor = RETENTION_PROD_FACTOR if gs.turn < OPENING_END else RETENTION_PROD_FACTOR
+    # Fallback: if threat-wave detection missed a fleet, raw inbound count is the safety net
+    enemy_in = inbound_enemy_ships(src.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    garrison_reserve = max(garrison_reserve, max(0.0, enemy_in - already))
+    if gs.turn < OPENING_SAFE_END:
+        prod_factor = RETENTION_PROD_FACTOR_SAFE
+    elif gs.turn < OPENING_END:
+        prod_factor = RETENTION_PROD_FACTOR_OPENING
+    else:
+        prod_factor = RETENTION_PROD_FACTOR
     base = max(retention_floor * min(retention_mult, 1.0), src.production * prod_factor)
     return max(base, garrison_reserve)
 
@@ -708,12 +779,17 @@ def score_target(target, src, available, gs, stage):
     owner_factor  = 1.5 if target.owner != -1 else 1.0
     enemy_pressure  = inbound_enemy_ships(target.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     pressure_factor = 1.0 / (1.0 + 0.05 * enemy_pressure)
+    recently_launched = (target.owner != -1 and any(
+        distance(f.x, f.y, target.x, target.y) < COUNTER_ATTACK_RADIUS
+        for f in gs.enemy_fleets
+    ))
+    counter_factor = COUNTER_ATTACK_FACTOR if recently_launched else 1.0
     garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
     if stage == "early":
-        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
         score = gross / max(1, garrison_cost)
     else:
-        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor
+        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
         score = gross - garrison_cost
     return score
 
@@ -806,80 +882,6 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
     return intents
 
 
-def _assignments_early(gs):
-    committed = {p.id: 0 for p in gs.my_planets}
-    targets = gs.neutral_planets + gs.enemy_planets
-    return _source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25, committed)
-
-
-def _assignments_mid(gs, posture):
-    retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
-    committed = {p.id: 0 for p in gs.my_planets}
-    targeted, intents = set(), []
-
-    for planet in gs.my_planets:
-        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        net = tl - already
-        if net <= 0: continue
-        needed = int(net) + 1
-        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
-            continue
-        for src in sorted([p for p in gs.my_planets if p.id != planet.id],
-                          key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
-            if needed <= 0: break
-            reserve = _source_reserve(src, RETENTION_MID, retention_mult, gs)
-            available = src.ships - committed[src.id] - reserve
-            send = min(available, needed)
-            if send <= 0: continue
-            dist = distance(src.x, src.y, planet.x, planet.y)
-            if travel_time(send, dist) > enemy_eta:
-                break
-            intents.append(Intent(src.id, planet.id, send, "reinforce"))
-            committed[src.id] += send
-            needed -= send
-
-    if intents and defensive_pressure(gs):
-        return intents
-
-    targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
-    intents.extend(_source_first_assignments(gs, targets, RETENTION_MID, retention_mult,
-                                             "attack", 0.5, committed, targeted, posture))
-    return intents
-
-
-def _assignments_late(gs, posture):
-    retention_mult = posture.retention_mult
-    committed = {p.id: 0 for p in gs.my_planets}
-    targeted, intents = set(), []
-
-    for planet in gs.my_planets:
-        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        net = tl - already
-        if net <= 0: continue
-        needed = int(net) + 1
-        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
-            continue
-        for src in sorted([p for p in gs.my_planets if p.id != planet.id],
-                          key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
-            if needed <= 0: break
-            reserve = _source_reserve(src, RETENTION_LATE, retention_mult, gs)
-            available = src.ships - committed[src.id] - reserve
-            send = min(available, needed)
-            if send <= 0: continue
-            dist = distance(src.x, src.y, planet.x, planet.y)
-            if travel_time(send, dist) > enemy_eta:
-                break
-            intents.append(Intent(src.id, planet.id, send, "reinforce"))
-            committed[src.id] += send
-            needed -= send
-
-    retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
-    intents.extend(_source_first_assignments(gs, gs.enemy_planets, retention_floor, retention_mult,
-                                             "attack", 1.0, committed, targeted, posture))
-
-    return intents
 
 # ── execution ──────────────────────────────────────────────────────────────────
 
@@ -904,9 +906,13 @@ def intents_to_moves(intents, gs):
                                   gs.planet_by_id, gs.orbiting_planet_ids,
                                   gs.angular_velocity, intent.num_ships)
         else:
+            if stage == "early":
+                tp = gs.planet_by_id.get(intent.target_planet_id)
+                if tp is not None and tp.production >= STATIC_BUFFER_PROD_THRESHOLD:
+                    send_count = min(available, math.ceil(intent.num_ships * STATIC_BUFFER_MULT_EARLY))
             angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
                               gs.planet_by_id, gs.orbiting_planet_ids,
-                              gs.angular_velocity, intent.num_ships)
+                              gs.angular_velocity, send_count)
         if angle is None: continue
         send = int(min(send_count, available))
         if send <= 0: continue
