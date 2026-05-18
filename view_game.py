@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""
+Run one Orbit Wars episode and open it in a browser as an interactive HTML replay.
+1670393043
+Usage:
+    python view_game.py
+    python view_game.py --seed 7
+    python view_game.py --seed 7 --p0 main.py --p1 old_top_agent.py
+    python view_game.py --seed 7 --out /tmp/my_game.html
+"""
+
+import argparse
+import os
+import sys
+import tempfile
+import webbrowser
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "orbit-wars"))
+
+from kaggle_environments import make  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Orbit Wars interactive HTML viewer")
+    ap.add_argument("--seed", type=int, default=0, help="Episode seed (default: 0)")
+    ap.add_argument("--p0", default="main.py", help="Agent for player 0 (default: main.py)")
+    ap.add_argument("--p1", default="old_top_agent.py", help="Agent for player 1 (default: old_top_agent.py)")
+    ap.add_argument("--out", default=None, help="HTML output path (default: temp file)")
+    ap.add_argument("--width",  type=int, default=900)
+    ap.add_argument("--height", type=int, default=700)
+    args = ap.parse_args()
+
+    BLUE  = "\033[94m"
+    RED   = "\033[91m"
+    GREEN = "\033[92m"
+    BOLD  = "\033[1m"
+    RESET = "\033[0m"
+
+    p0_label = f"{BLUE}{BOLD}P0 {args.p0}{RESET}"
+    p1_label = f"{RED}{BOLD}P1 {args.p1}{RESET}"
+
+    print(f"seed={args.seed}  {p0_label}  vs  {p1_label}")
+    env = make("orbit_wars", configuration={"seed": args.seed}, debug=False)
+    env.run([args.p0, args.p1])
+
+    rewards  = [s.reward  for s in env.steps[-1]]
+    statuses = [s.status  for s in env.steps[-1]]
+    turns    = len(env.steps) - 1
+
+    def _result(reward, label):
+        if reward is None:
+            return f"{label} ?"
+        if reward > 0:
+            return f"{GREEN}{BOLD}WIN{RESET}  {label}"
+        if reward < 0:
+            return f"LOSS {label}"
+        return f"DRAW {label}"
+
+    print(f"done — {turns} turns")
+    print(f"  {_result(rewards[0], p0_label)}")
+    print(f"  {_result(rewards[1], p1_label)}")
+
+    html = env.render(mode="html", width=args.width, height=args.height)
+
+    if args.out:
+        out_path = args.out
+    else:
+        fd, out_path = tempfile.mkstemp(suffix=".html", prefix="orbit_wars_")
+        os.close(fd)
+
+    with open(out_path, "w") as fh:
+        fh.write(html)
+
+    print(f"replay → {out_path}")
+    webbrowser.open(f"file://{os.path.abspath(out_path)}")
+
+
+if __name__ == "__main__":
+    main()

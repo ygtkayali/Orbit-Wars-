@@ -64,10 +64,8 @@ Hooks in `.claude/hooks/` gate writes and turn-end via `.claude/workflow-state.j
 - **Verification** (`implementation-verifier`): set `active_skill: "implementation-verifier"`, `verification_required: true`, then invoke the skill; set `verification_done: true` when checks pass
 - **Review-sync** (`project-review-sync`): set `phase: "review-sync"`, `review_subphase: "<current subphase name>"`; before stopping to show a proposal and await user input, set `review_subphase: "awaiting_approval"`; set `review_subphase: "complete"` when the full review is done. The stop-gate allows exit only on `awaiting_approval` or `complete` — any other named subphase is treated as abandoned in-progress work and is blocked.
 
-**`skill_entered` requirement (Claude Code only)**: setting `active_skill` triggers a hook that will block all gated writes until `skill_entered: true`. After setting `active_skill`, invoke the Skill tool immediately. As the very first action inside the skill's execution — before reading files or writing anything — set `skill_entered: true` in workflow-state.json. This is a Claude Code platform rule; it is not part of the skill's own procedure. The sequence is always: set active_skill state → invoke Skill tool → set skill_entered: true → follow SKILL.md procedure.
-
 **Timestamp requirement**: whenever writing non-default state, include `"state_set_at": "<ISO-8601 UTC timestamp>"` (e.g. `2026-05-15T14:32:00Z`). session-start.sh uses this to detect stale state from previous sessions. Without it, the hook falls back to file mtime, which is less reliable.
 
-Defaults: `phase: "none"`, `active_skill: "none"`, `skill_entered: false`, `gate_status: "none"`, `approved_scope: []`, `verification_required: false`, `verification_done: false`, `state_set_at: null`
+Defaults: `phase: "none"`, `active_skill: "none"`, `gate_status: "none"`, `approved_scope: []`, `verification_required: false`, `verification_done: false`, `state_set_at: null`
 
 Active in-flight work items are tracked via `docs/In-flight/` artifacts, not a field in workflow-state.json.

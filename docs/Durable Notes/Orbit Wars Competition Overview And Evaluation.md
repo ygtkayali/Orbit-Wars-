@@ -1,7 +1,7 @@
 # Orbit Wars Competition Overview And Evaluation
 
-Status: [[status-draft]]
-Type: [[idea-note]]
+Status: [[status-active]]
+Type: [[design-note]]
 Related: [[Start A New Data Science Project]], [[Orbit Wars Submission And Monitoring Workflow]], [[Orbit Wars Agent Interface And Local Testing]]
 Created: 16-05-2026
 Last Reviewed: 16-05-2026

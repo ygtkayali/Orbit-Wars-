@@ -1,7 +1,7 @@
 # Orbit Wars Game Rules Reference
 
-Status: [[status-draft]]
-Type: [[idea-note]]
+Status: [[status-active]]
+Type: [[design-note]]
 Related: [[Orbit Wars Strategy And Feature Ideas]], [[Current Feature Families]], [[Data Inventory]]
 Created: 16-05-2026
 Last Reviewed: 16-05-2026

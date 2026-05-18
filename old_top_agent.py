@@ -1,7 +1,11 @@
 import math
+from itertools import combinations
 from dataclasses import dataclass
 
 from kaggle_environments.envs.orbit_wars.orbit_wars import Planet, Fleet, CENTER, ROTATION_RADIUS_LIMIT
+
+# ── cross-turn target reservation ledger ──────────────────────────────────────
+_target_ledger: dict[int, int] = {}  # target_planet_id → ships committed in previous turns
 
 # ── geometry ───────────────────────────────────────────────────────────────────
 
@@ -32,6 +36,23 @@ def fleet_speed(num_ships: int) -> float:
 
 def travel_time(num_ships: int, dist: float) -> int:
     return math.ceil(dist / fleet_speed(num_ships))
+
+
+def intercept_travel_turns(num_ships, src_x, src_y, target_id,
+                           planet_by_id, orbiting_planet_ids, angular_velocity,
+                           n_iter=3) -> int:
+    target = planet_by_id[target_id]
+    dist = distance(src_x, src_y, target.x, target.y)
+    t = travel_time(num_ships, dist)
+    if target_id not in orbiting_planet_ids or angular_velocity == 0.0:
+        return t
+    for _ in range(n_iter):
+        tx, ty = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, t)
+        t_new = travel_time(num_ships, distance(src_x, src_y, tx, ty))
+        if t_new == t:
+            break
+        t = t_new
+    return t
 
 
 def orbit_position(planet_id, planet_by_id, orbiting_planet_ids, angular_velocity, turns_ahead):
@@ -79,6 +100,7 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
     dy = math.sin(angle)
     fx = from_x + dx * (source_radius + LAUNCH_CLEARANCE)
     fy = from_y + dy * (source_radius + LAUNCH_CLEARANCE)
+    obstacle_ids = [pid for pid in planet_by_id if pid != target_id]
     for turn in range(1, max_turns + 1):
         old_fleet = (fx, fy)
         fx += dx * speed
@@ -90,6 +112,12 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
             return turn
         if crosses_sun(old_fleet[0], old_fleet[1], new_fleet[0], new_fleet[1]):
             return None
+        for pid in obstacle_ids:
+            obs = planet_by_id[pid]
+            obs_start = orbit_position(pid, planet_by_id, orbiting_planet_ids, angular_velocity, turn - 1)
+            obs_end   = orbit_position(pid, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
+            if swept_circle_hit(old_fleet, new_fleet, obs_start, obs_end, obs.radius):
+                return None
     return None
 
 
@@ -168,25 +196,85 @@ def effective_garrison(planet, travel_turns):
     return planet.ships + planet.production * travel_turns
 
 
-def threat_level(planet, enemy_fleets, planet_by_id):
-    total_inbound = 0
-    earliest_eta  = float("inf")
+def _gather_threat_waves(planet, enemy_fleets, planet_by_id,
+                         orbiting_planet_ids=None, angular_velocity=0.0):
+    is_orbiting = (orbiting_planet_ids is not None
+                   and planet.id in orbiting_planet_ids
+                   and angular_velocity != 0.0)
+    waves = []
     for fleet in enemy_fleets:
         dx, dy = math.cos(fleet.angle), math.sin(fleet.angle)
         to_tx, to_ty = planet.x - fleet.x, planet.y - fleet.y
+        fleet_eta = None
+        if is_orbiting:
+            orb_r = math.hypot(planet.x - SUN_X, planet.y - SUN_Y)
+            ex, ey = fleet.x - SUN_X, fleet.y - SUN_Y
+            b    = 2.0 * (ex * dx + ey * dy)
+            c    = ex * ex + ey * ey - orb_r * orb_r
+            disc = b * b - 4.0 * c
+            if disc < 0.0:
+                continue
+            root  = math.sqrt(disc)
+            t_near = (-b - root) * 0.5
+            t_far  = (-b + root) * 0.5
+            t_int  = t_far if t_near < 0.0 else t_near
+            if t_int <= 0.0:
+                continue
+            eta_f  = t_int / fleet_speed(fleet.ships)
+            theta  = math.atan2(planet.y - SUN_Y, planet.x - SUN_X) + angular_velocity * eta_f
+            to_tx  = SUN_X + orb_r * math.cos(theta) - fleet.x
+            to_ty  = SUN_Y + orb_r * math.sin(theta) - fleet.y
+            fleet_eta = math.ceil(eta_f)
         if to_tx * dx + to_ty * dy <= 0:
             continue
         if abs(to_tx * dy - to_ty * dx) < planet.radius:
-            eta = math.ceil(math.hypot(to_tx, to_ty) / fleet_speed(fleet.ships))
-            earliest_eta = min(earliest_eta, eta)
-            total_inbound += fleet.ships
-    if total_inbound == 0:
+            if fleet_eta is None:
+                fleet_eta = math.ceil(math.hypot(to_tx, to_ty) / fleet_speed(fleet.ships))
+            waves.append((fleet_eta, fleet.ships))
+    waves.sort()
+    return waves
+
+
+def threat_info(planet, enemy_fleets, planet_by_id,
+                orbiting_planet_ids=None, angular_velocity=0.0):
+    waves = _gather_threat_waves(planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+    if not waves:
+        return 0.0, float("inf")
+    garrison = float(planet.ships)
+    prev_tick = 0
+    for eta, ships in waves:
+        garrison += planet.production * (eta - prev_tick)
+        garrison -= ships
+        if garrison < 0:
+            return -garrison, eta
+        prev_tick = eta
+    return 0.0, float("inf")
+
+
+def _required_garrison(planet, enemy_fleets, planet_by_id,
+                        orbiting_planet_ids=None, angular_velocity=0.0):
+    """Minimum ships needed NOW so the planet survives all incoming enemy waves."""
+    waves = _gather_threat_waves(planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+    if not waves:
         return 0.0
-    projected_garrison = planet.ships + planet.production * earliest_eta
-    return total_inbound - projected_garrison
+    required = 0.0
+    cum_enemy = 0.0
+    for eta, ships in waves:
+        cum_enemy += ships
+        # garrison G survives this prefix if: G + production*eta >= cum_enemy + 1
+        needed = max(0.0, cum_enemy - planet.production * eta + 1)
+        required = max(required, needed)
+    return required
 
 
-PROD_VALUE_EXP = 1.5
+def threat_level(planet, enemy_fleets, planet_by_id,
+                 orbiting_planet_ids=None, angular_velocity=0.0):
+    tl, _ = threat_info(planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+    return tl
+
+
+PROD_VALUE_EXP       = 1.2
+EARLY_PROD_VALUE_EXP = 1.4
 
 
 def planet_value(planet, turns_remaining):
@@ -197,27 +285,66 @@ def surplus_ships(planet, retention_floor):
     return max(0, planet.ships - retention_floor)
 
 
-def _inbound_ships(planet_id, fleets, planet_by_id):
+def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
     target = planet_by_id.get(planet_id)
     if target is None:
         return 0
+    is_orbiting = (orbiting_planet_ids is not None
+                   and planet_id in orbiting_planet_ids
+                   and angular_velocity != 0.0)
     total = 0
     for fleet in fleets:
         dx, dy = math.cos(fleet.angle), math.sin(fleet.angle)
         to_tx, to_ty = target.x - fleet.x, target.y - fleet.y
+        if is_orbiting:
+            # The fleet was aimed at the planet's future position, not its current
+            # one.  Use the distance along the fleet's ray to the planet's orbital
+            # circle (quadratic ray-circle intersection) as the ETA, then project
+            # the planet forward by that many turns.
+            orb_r = math.hypot(target.x - SUN_X, target.y - SUN_Y)
+            ex, ey = fleet.x - SUN_X, fleet.y - SUN_Y
+            b    = 2.0 * (ex * dx + ey * dy)
+            c    = ex * ex + ey * ey - orb_r * orb_r
+            disc = b * b - 4.0 * c          # a = dx²+dy² = 1
+            if disc < 0.0:
+                continue                    # ray misses the orbit entirely
+            root = math.sqrt(disc)
+            t_near = (-b - root) * 0.5
+            t_far  = (-b + root) * 0.5
+            t_intersect = t_far if t_near < 0.0 else t_near
+            if t_intersect <= 0.0:
+                continue                    # orbit is behind the fleet
+            eta   = t_intersect / fleet_speed(fleet.ships)
+            theta = math.atan2(target.y - SUN_Y, target.x - SUN_X) + angular_velocity * eta
+            to_tx = SUN_X + orb_r * math.cos(theta) - fleet.x
+            to_ty = SUN_Y + orb_r * math.sin(theta) - fleet.y
         if to_tx * dx + to_ty * dy <= 0:
             continue
         if abs(to_tx * dy - to_ty * dx) < target.radius:
+            dist = math.hypot(to_tx, to_ty)
+            if dist / fleet_speed(fleet.ships) > MAX_INBOUND_ETA:
+                continue
             total += fleet.ships
     return total
 
 
-def inbound_friendly_ships(planet_id, my_fleets, planet_by_id):
-    return _inbound_ships(planet_id, my_fleets, planet_by_id)
+def inbound_friendly_ships(planet_id, my_fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    return _inbound_ships(planet_id, my_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
 
 
-def inbound_enemy_ships(planet_id, enemy_fleets, planet_by_id):
-    return _inbound_ships(planet_id, enemy_fleets, planet_by_id)
+def inbound_enemy_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    return _inbound_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+
+
+def _refresh_target_ledger(gs):
+    for tid in list(_target_ledger):
+        planet = gs.planet_by_id.get(tid)
+        if planet is None or planet.owner == gs.player:
+            del _target_ledger[tid]
+            continue
+        if inbound_friendly_ships(tid, gs.my_fleets, gs.planet_by_id,
+                                  gs.orbiting_planet_ids, gs.angular_velocity) == 0:
+            del _target_ledger[tid]
 
 # ── strategy ───────────────────────────────────────────────────────────────────
 
@@ -226,9 +353,24 @@ RETENTION_MID   = 20
 RETENTION_LATE  = 30
 EARLY_END   = 100
 MID_END     = 350
-OPENING_END = 40
-MAX_SOURCE_CANDIDATES = 8
-MAX_TARGET_INTENTS    = 8
+OPENING_END           = 40
+MAX_INBOUND_ETA       = 80
+RETENTION_PROD_FACTOR = 2
+HOLD_HALFLIFE         = 35.0
+LOCAL_STRIKE_GROUP_SIZE = 5
+LOCAL_STRIKE_CANDIDATES = 7
+LOCAL_STRIKE_FINISH_PLANETS = 4
+LOCAL_STRIKE_BIG_TARGET = 120
+FINISH_ADVANTAGE_SCORE = 0.68
+PRESS_ADVANTAGE_SCORE  = 0.55
+DEFEND_ADVANTAGE_SCORE = 0.42
+FINISH_PROD_SHARE      = 0.58
+FINISH_SHIP_SHARE      = 0.52
+FINISH_AVAILABLE_RATIO = 0.75
+DEFENSIVE_THREAT_COUNT = 2
+DEFENSIVE_HARD_THREAT_COUNT = 3
+DEFENSIVE_ENEMY_FLEET_RATIO  = 1.25
+TARGET_CHECK_LIMIT     = 3
 
 
 @dataclass
@@ -240,25 +382,104 @@ class Intent:
 
 
 @dataclass
-class TargetOption:
-    source_id: int
-    target_id: int
-    ships:     int
-    score:     float
-    priority:  str
+class Posture:
+    mode: str
+    retention_mult: float
+    enemy_only: bool
+    prod_share: float
+    ship_share: float
+    available_ratio: float
+    advantage: float
 
 
-def game_stage(turn):
-    if turn < EARLY_END: return "early"
-    if turn < MID_END:   return "mid"
-    return "late"
+def _my_prod_ratio(gs):
+    total_prod = sum(p.production for p in gs.planets if p.id not in gs.comet_planet_ids)
+    return sum(p.production for p in gs.my_planets) / max(1, total_prod)
+
+
+def _prod_share_vs_enemy(gs):
+    my_prod = sum(p.production for p in gs.my_planets)
+    enemy_prod = sum(p.production for p in gs.enemy_planets)
+    return my_prod / max(1, my_prod + enemy_prod)
+
+
+def _ship_total(planets, fleets):
+    return sum(p.ships for p in planets) + sum(f.ships for f in fleets)
+
+
+def _available_attack_ships(gs, retention_floor=RETENTION_LATE, retention_mult=1.0):
+    total = 0.0
+    for planet in gs.my_planets:
+        reserve = _source_reserve(planet, retention_floor, retention_mult, gs)
+        total += max(0.0, planet.ships - reserve)
+    return total
+
+
+def advantage_metrics(gs):
+    my_total = _ship_total(gs.my_planets, gs.my_fleets)
+    enemy_total = _ship_total(gs.enemy_planets, gs.enemy_fleets)
+    prod_share = _prod_share_vs_enemy(gs)
+    ship_share = my_total / max(1, my_total + enemy_total)
+    total_planets = len(gs.my_planets) + len(gs.enemy_planets)
+    planet_share = len(gs.my_planets) / max(1, total_planets)
+    available_ratio = _available_attack_ships(gs) / max(1, enemy_total)
+    available_score = min(1.0, available_ratio / 1.5)
+    advantage = (
+        0.40 * prod_share
+        + 0.25 * ship_share
+        + 0.20 * available_score
+        + 0.15 * planet_share
+    )
+    return prod_share, ship_share, available_ratio, advantage
+
+
+def game_stage(gs):
+    total_planets = [p for p in gs.planets if p.id not in gs.comet_planet_ids]
+    owned_ratio   = len(gs.my_planets) / max(1, len(total_planets))
+    prod_share    = _prod_share_vs_enemy(gs)
+    if gs.turn >= MID_END or owned_ratio >= 0.60 or prod_share >= 0.60:
+        return "late"
+    if gs.turn < EARLY_END and owned_ratio < 0.35:
+        return "early"
+    return "mid"
+
+
+def combat_posture(gs):
+    prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs)
+    winning = prod_share >= FINISH_PROD_SHARE and (
+        ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
+    )
+    if winning or advantage >= FINISH_ADVANTAGE_SCORE:
+        return Posture("finish", 0.45, True,  prod_share, ship_share, available_ratio, advantage)
+    if advantage >= PRESS_ADVANTAGE_SCORE:
+        return Posture("press",  0.7,  False, prod_share, ship_share, available_ratio, advantage)
+    if advantage <= DEFEND_ADVANTAGE_SCORE:
+        return Posture("defend", 1.5,  True,  prod_share, ship_share, available_ratio, advantage)
+    return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)
 
 
 def plan_assignments(gs):
-    stage = game_stage(gs.turn)
+    posture = combat_posture(gs)
+    stage   = game_stage(gs)
     if stage == "early": return _assignments_early(gs)
-    if stage == "mid":   return _assignments_mid(gs)
-    return _assignments_late(gs)
+    if stage == "mid":   return _assignments_mid(gs, posture)
+    return _assignments_late(gs, posture)
+
+
+def defensive_pressure(gs):
+    threatened = 0
+    for planet in gs.my_planets:
+        tl, _ = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        if tl - already > 0:
+            threatened += 1
+
+    enemy_fleet_ships = sum(f.ships for f in gs.enemy_fleets)
+    my_fleet_ships = sum(f.ships for f in gs.my_fleets)
+    return threatened >= DEFENSIVE_HARD_THREAT_COUNT or (
+        threatened >= DEFENSIVE_THREAT_COUNT
+        and enemy_fleet_ships > my_fleet_ships * DEFENSIVE_ENEMY_FLEET_RATIO
+    )
 
 
 def _target_future_strength(target, travel_turns):
@@ -277,24 +498,66 @@ def _target_enemy_pressure(target_id, enemy_inbound, enemy_awareness):
     return int(enemy_inbound.get(target_id, 0) * enemy_awareness)
 
 
-def _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support, enemy_awareness):
-    future_strength = _target_future_strength(target, travel_turns)
-    friendly_help   = _target_help(target.id, friendly_inbound, planned_support)
-    enemy_pressure  = _target_enemy_pressure(target.id, enemy_inbound, enemy_awareness)
+def _race_adjusted_garrison(target, our_travel_turns, enemy_fleets, planet_by_id,
+                             orbiting_planet_ids, angular_velocity):
+    """
+    For neutral targets: simulate enemy fleet waves up to our arrival and return
+    the garrison we will actually face. Returns None when no enemy fleet arrives
+    before us (fall back to standard calculation).
+    """
+    if target.owner != -1:
+        return None
+    waves = _gather_threat_waves(target, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+    if not waves or waves[0][0] >= our_travel_turns:
+        return None
+    garrison = float(target.ships)
+    enemy_captured = False
+    prev_turn = 0
+    for eta, ships in waves:
+        if eta >= our_travel_turns:
+            break
+        if enemy_captured:
+            garrison += target.production * (eta - prev_turn)
+        garrison -= ships
+        if garrison < 0:
+            enemy_captured = True
+            garrison = -garrison
+        prev_turn = eta
+    if enemy_captured:
+        garrison += target.production * (our_travel_turns - prev_turn)
+    return max(0.0, garrison)
+
+
+def _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support,
+                  enemy_awareness, adj_garrison=None):
+    if adj_garrison is not None:
+        future_strength = adj_garrison
+        enemy_pressure  = 0  # baked into adj_garrison; skip to avoid double-counting
+    else:
+        future_strength = _target_future_strength(target, travel_turns)
+        enemy_pressure  = _target_enemy_pressure(target.id, enemy_inbound, enemy_awareness)
+    friendly_help = _target_help(target.id, friendly_inbound, planned_support)
     return max(0, future_strength + enemy_pressure - friendly_help + 1)
 
 
-def _capture_option(target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness):
-    dist = distance(src.x, src.y, target.x, target.y)
-    travel_turns = travel_time(available, dist)
-    needed = _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support, enemy_awareness)
+def _capture_option(target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness, gs):
+    travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
+                                          gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    adj = _race_adjusted_garrison(target, travel_turns, gs.enemy_fleets, gs.planet_by_id,
+                                  gs.orbiting_planet_ids, gs.angular_velocity)
+    needed = _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support,
+                           enemy_awareness, adj)
     if needed == 0:
         return None
     for _ in range(8):
         if needed > available:
             return None
-        travel_turns = travel_time(needed, dist)
-        updated = _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support, enemy_awareness)
+        travel_turns = intercept_travel_turns(needed, src.x, src.y, target.id,
+                                              gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        adj = _race_adjusted_garrison(target, travel_turns, gs.enemy_fleets, gs.planet_by_id,
+                                      gs.orbiting_planet_ids, gs.angular_velocity)
+        updated = _capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support,
+                                enemy_awareness, adj)
         if updated == needed:
             break
         needed = updated
@@ -303,91 +566,223 @@ def _capture_option(target, src, available, friendly_inbound, enemy_inbound, pla
     return needed, travel_turns
 
 
-def _target_score(target, src, ships_needed, travel_turns, gs, source_threat, enemy_awareness):
-    owner_bonus      = 1.35 if target.owner == -1 else 1.0
-    production_value = planet_value(target, gs.turns_remaining) * owner_bonus
-    enemy_penalty    = enemy_awareness * max(0.0, source_threat.get(src.id, 0.0))
-    risk_penalty     = _target_risk(target, src, ships_needed, travel_turns, gs, enemy_awareness)
-    return production_value / (ships_needed + 1.0) / (travel_turns + 1.0) - enemy_penalty - risk_penalty
+def _source_reserve(src, retention_floor, retention_mult, gs):
+    req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    garrison_reserve = max(0.0, req - already)
+    base = max(retention_floor * min(retention_mult, 1.0), src.production * RETENTION_PROD_FACTOR)
+    return max(base, garrison_reserve)
 
 
-def _target_risk(target, src, ships_needed, travel_turns, gs, enemy_awareness):
-    opening    = gs.turn < OPENING_END
-    stationary = target.id not in gs.orbiting_planet_ids
-    strongest_source = max((p.ships for p in gs.my_planets), default=src.ships)
-    risk = 0.0
+def _local_group_sources(target, gs, committed, retention_floor, retention_mult):
+    nearby = sorted(
+        gs.my_planets,
+        key=lambda p: distance(p.x, p.y, target.x, target.y),
+    )[:LOCAL_STRIKE_CANDIDATES]
+    strongest = sorted(
+        gs.my_planets,
+        key=lambda p: p.ships - committed.get(p.id, 0),
+        reverse=True,
+    )[:LOCAL_STRIKE_CANDIDATES]
 
-    if target.id in gs.orbiting_planet_ids:
-        risk += 45.0 if opening else 18.0
-    if target.owner != -1:
-        risk += 18.0 + 14.0 * enemy_awareness
-    if target.ships >= strongest_source:
-        risk += 12.0
-    if travel_turns > 12:
-        risk += (travel_turns - 12) * (1.2 if opening else 0.4)
-    if ships_needed > src.ships * 0.75:
-        risk += 8.0 if opening else 3.0
-    if opening and target.owner == -1 and stationary and target.ships < strongest_source:
-        risk -= 30.0
+    candidates = []
+    for src in nearby + strongest:
+        if any(existing.id == src.id for existing, _, _ in candidates):
+            continue
+        if crosses_sun(src.x, src.y, target.x, target.y):
+            continue
+        reserve = _source_reserve(src, retention_floor, retention_mult, gs)
+        available = src.ships - committed.get(src.id, 0) - reserve
+        if available <= 0:
+            continue
+        dist = distance(src.x, src.y, target.x, target.y)
+        candidates.append((src, available, dist))
+    return candidates
 
-    return risk
+
+def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
+                        friendly_inbound, enemy_inbound, planned_support, enemy_awareness,
+                        max_group_size=LOCAL_STRIKE_GROUP_SIZE):
+    candidates = _local_group_sources(target, gs, committed, retention_floor, retention_mult)
+    if len(candidates) < 2:
+        return None
+
+    for group_size in range(2, min(max_group_size, len(candidates)) + 1):
+        valid = []
+        for group in combinations(candidates, group_size):
+            # Use full available ships for initial estimate (fastest possible travel)
+            slowest_turns = max(
+                intercept_travel_turns(max(1, int(available)), src.x, src.y, target.id,
+                                       gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+                for src, available, _ in group
+            )
+            adj = _race_adjusted_garrison(target, slowest_turns, gs.enemy_fleets, gs.planet_by_id,
+                                          gs.orbiting_planet_ids, gs.angular_velocity)
+            needed = _capture_need(target, slowest_turns, friendly_inbound, enemy_inbound,
+                                   planned_support, enemy_awareness, adj)
+            if needed <= 0:
+                continue
+            total_available = sum(available for _, available, _ in group)
+            if total_available < needed:
+                continue
+
+            remaining = math.ceil(needed)
+            allocation = []
+            for src, available, _ in sorted(group, key=lambda item: (
+                intercept_travel_turns(max(1, int(item[1])), item[0].x, item[0].y, target.id,
+                                       gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity),
+                -item[1]
+            )):
+                send = min(math.ceil(available), remaining)
+                if send <= 0:
+                    continue
+                allocation.append((src, send))
+                remaining -= send
+                if remaining <= 0:
+                    break
+            if remaining > 0 or len(allocation) < 2:
+                continue
+
+            # Recompute slowest with actual ships sent (fewer ships = slower)
+            actual_slowest = max(
+                intercept_travel_turns(ships, src.x, src.y, target.id,
+                                       gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+                for src, ships in allocation
+            )
+            adj2 = _race_adjusted_garrison(target, actual_slowest, gs.enemy_fleets, gs.planet_by_id,
+                                           gs.orbiting_planet_ids, gs.angular_velocity)
+            updated_need = _capture_need(target, actual_slowest, friendly_inbound, enemy_inbound,
+                                         planned_support, enemy_awareness, adj2)
+            if sum(ships for _, ships in allocation) < updated_need:
+                continue
+            valid.append((actual_slowest, sum(ships for _, ships in allocation), allocation))
+
+        if valid:
+            valid.sort(key=lambda item: (item[0], item[1]))
+            return valid[0][2]
+    return None
 
 
-def select_target_intents(gs, targets, retention_floor, priority, enemy_awareness,
-                          committed=None, targeted=None):
-    committed = committed if committed is not None else {p.id: 0 for p in gs.my_planets}
-    targeted  = targeted  if targeted  is not None else set()
-    planned_support = {}
-    intents, options = [], []
-    target_ids = [t.id for t in targets]
+def _use_local_strike_group(target, gs, stage, posture=None):
+    if stage == "early":
+        if target.owner == -1 and target.production >= 2:
+            return 2
+        return 0
+    if stage == "mid":
+        if target.owner != -1 or target.production >= 3:
+            return 3
+        return 0
+    if stage != "late":
+        return 0
+    if posture is not None and posture.mode in ("finish", "press"):
+        return LOCAL_STRIKE_GROUP_SIZE
+    return 3
+
+
+def score_target(target, src, available, gs, stage):
+    travel_turns  = intercept_travel_turns(available, src.x, src.y, target.id,
+                                           gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    useful_turns  = max(0, gs.turns_remaining - travel_turns)
+    if stage == "late" and useful_turns <= 0:
+        return -1e9
+    dist_discount = math.exp(-travel_turns / HOLD_HALFLIFE)
+    owner_factor  = 1.5 if target.owner != -1 else 1.0
+    enemy_pressure  = inbound_enemy_ships(target.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    pressure_factor = 1.0 / (1.0 + 0.05 * enemy_pressure)
+    garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
+    if stage == "early":
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor
+        score = gross / max(1, garrison_cost)
+    else:
+        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor
+        score = gross - garrison_cost
+    return score
+
+
+def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
+                               enemy_awareness, committed=None, targeted=None, posture=None):
+    if committed is None:
+        committed = {p.id: 0 for p in gs.my_planets}
+    if targeted is None:
+        targeted = set()
+
+    stage       = game_stage(gs)
+    finish_mode = posture is not None and posture.mode in ("finish", "press")
+
+    target_ids = [t.id for t in target_pool]
     friendly_inbound = {
-        tid: inbound_friendly_ships(tid, gs.my_fleets, gs.planet_by_id)
+        tid: max(
+            inbound_friendly_ships(tid, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity),
+            _target_ledger.get(tid, 0),
+        )
         for tid in target_ids
     }
     enemy_inbound = {
-        tid: inbound_enemy_ships(tid, gs.enemy_fleets, gs.planet_by_id)
+        tid: inbound_enemy_ships(tid, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
         for tid in target_ids
     }
-    source_threat = {
-        src.id: threat_level(src, gs.enemy_fleets, gs.planet_by_id)
-        for src in gs.my_planets
-    }
+    planned_support = {}
+    intents = []
+    coop_needed = []  # targets that couldn't be solo-captured
+    seen_coop = set()
 
-    for target in targets:
+    sources = sorted(gs.my_planets,
+                     key=lambda p: p.ships - committed.get(p.id, 0),
+                     reverse=True)
+
+    for src in sources:
+        reserve   = _source_reserve(src, retention_floor, retention_mult, gs)
+        available = src.ships - committed.get(src.id, 0) - reserve
+        if available <= 0:
+            continue
+
+        fi = {} if finish_mode else friendly_inbound
+
+        scored = sorted(
+            [(t, score_target(t, src, available, gs, stage)) for t in target_pool if t.id not in targeted],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+
+        fired = False
+        for target, _ in scored[:TARGET_CHECK_LIMIT]:
+            option = _capture_option(target, src, available, fi, enemy_inbound,
+                                     planned_support, enemy_awareness, gs)
+            if option is None:
+                if target.id not in targeted and target.id not in seen_coop:
+                    coop_needed.append(target)
+                    seen_coop.add(target.id)
+                continue
+            needed, _ = option
+            if aim_angle(src.x, src.y, src.radius, target.id,
+                         gs.planet_by_id, gs.orbiting_planet_ids,
+                         gs.angular_velocity, needed) is None:
+                continue
+            intents.append(Intent(src.id, target.id, needed, priority))
+            committed[src.id] = committed.get(src.id, 0) + needed
+            planned_support[target.id] = planned_support.get(target.id, 0) + needed
+            targeted.add(target.id)
+            fired = True
+            break
+
+    # Cooperative pass for targets that couldn't be solo-captured
+    for target in coop_needed:
         if target.id in targeted:
             continue
-        candidates = sorted(
-            gs.my_planets,
-            key=lambda src: distance(src.x, src.y, target.x, target.y),
-        )[:MAX_SOURCE_CANDIDATES]
-        for src in candidates:
-            available = src.ships - committed.get(src.id, 0) - retention_floor
-            if available <= 0:
-                continue
-            option = _capture_option(
-                target, src, available, friendly_inbound, enemy_inbound, planned_support, enemy_awareness,
-            )
-            if option is None:
-                continue
-            needed, travel_turns = option
-            score = _target_score(target, src, needed, travel_turns, gs, source_threat, enemy_awareness)
-            options.append(TargetOption(src.id, target.id, needed, score, priority))
-
-    for option in sorted(options, key=lambda o: o.score, reverse=True):
-        if len(intents) >= MAX_TARGET_INTENTS:
-            break
-        if option.target_id in targeted:
+        group_cap = _use_local_strike_group(target, gs, stage, posture)
+        if group_cap <= 0:
             continue
-        src = gs.planet_by_id.get(option.source_id)
-        if src is None:
+        fi = {} if finish_mode else friendly_inbound
+        selected = _local_strike_group(target, gs, committed, retention_floor, retention_mult,
+                                       fi, enemy_inbound, planned_support, enemy_awareness,
+                                       max_group_size=group_cap)
+        if selected is None:
             continue
-        available = src.ships - committed.get(src.id, 0) - retention_floor
-        if available < option.ships:
-            continue
-        intents.append(Intent(option.source_id, option.target_id, option.ships, option.priority))
-        committed[src.id] = committed.get(src.id, 0) + option.ships
-        planned_support[option.target_id] = planned_support.get(option.target_id, 0) + option.ships
-        targeted.add(option.target_id)
+        for src, ships in selected:
+            intents.append(Intent(src.id, target.id, ships, priority))
+            committed[src.id] = committed.get(src.id, 0) + ships
+        planned_support[target.id] = planned_support.get(target.id, 0) + sum(ships for _, ships in selected)
+        targeted.add(target.id)
 
     return intents
 
@@ -395,71 +790,75 @@ def select_target_intents(gs, targets, retention_floor, priority, enemy_awarenes
 def _assignments_early(gs):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
-    return select_target_intents(gs, targets, RETENTION_EARLY, "expand", 0.25, committed)
+    return _source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25, committed)
 
 
-def _assignments_mid(gs):
+def _assignments_mid(gs, posture):
+    retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted, intents = set(), []
 
     for planet in gs.my_planets:
-        tl      = threat_level(planet, gs.enemy_fleets, gs.planet_by_id)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id)
+        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
         net = tl - already
         if net <= 0: continue
         needed = int(net) + 1
+        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+            continue
         for src in sorted([p for p in gs.my_planets if p.id != planet.id],
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
-            available = src.ships - committed[src.id] - RETENTION_MID
+            reserve = _source_reserve(src, RETENTION_MID, retention_mult, gs)
+            available = src.ships - committed[src.id] - reserve
             send = min(available, needed)
             if send <= 0: continue
+            dist = distance(src.x, src.y, planet.x, planet.y)
+            if travel_time(send, dist) > enemy_eta:
+                break
             intents.append(Intent(src.id, planet.id, send, "reinforce"))
             committed[src.id] += send
             needed -= send
 
-    targets = gs.enemy_planets + gs.neutral_planets
-    intents.extend(select_target_intents(gs, targets, RETENTION_MID, "attack", 0.5, committed, targeted))
+    if intents and defensive_pressure(gs):
+        return intents
+
+    targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
+    intents.extend(_source_first_assignments(gs, targets, RETENTION_MID, retention_mult,
+                                             "attack", 0.5, committed, targeted, posture))
     return intents
 
 
-def _assignments_late(gs):
+def _assignments_late(gs, posture):
+    retention_mult = posture.retention_mult
     committed = {p.id: 0 for p in gs.my_planets}
     targeted, intents = set(), []
 
     for planet in gs.my_planets:
-        tl      = threat_level(planet, gs.enemy_fleets, gs.planet_by_id)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id)
+        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
         net = tl - already
         if net <= 0: continue
         needed = int(net) + 1
+        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+            continue
         for src in sorted([p for p in gs.my_planets if p.id != planet.id],
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
-            available = src.ships - committed[src.id] - RETENTION_LATE
+            reserve = _source_reserve(src, RETENTION_LATE, retention_mult, gs)
+            available = src.ships - committed[src.id] - reserve
             send = min(available, needed)
             if send <= 0: continue
+            dist = distance(src.x, src.y, planet.x, planet.y)
+            if travel_time(send, dist) > enemy_eta:
+                break
             intents.append(Intent(src.id, planet.id, send, "reinforce"))
             committed[src.id] += send
             needed -= send
 
-    intents.extend(select_target_intents(gs, gs.enemy_planets, RETENTION_LATE, "attack", 1.0, committed, targeted))
-
-    if gs.enemy_planets:
-        for src in gs.my_planets:
-            available = src.ships - committed[src.id] - RETENTION_LATE
-            if available <= 0: continue
-            others = [p for p in gs.my_planets if p.id != src.id]
-            if not others: continue
-            dest = min(
-                others,
-                key=lambda p: min(distance(p.x, p.y, e.x, e.y) for e in gs.enemy_planets),
-            )
-            dist = distance(src.x, src.y, dest.x, dest.y)
-            t = travel_time(available, dist)
-            if gs.turn + t >= 500: continue
-            intents.append(Intent(src.id, dest.id, available, "reinforce"))
-            committed[src.id] += available
+    retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
+    intents.extend(_source_first_assignments(gs, gs.enemy_planets, retention_floor, retention_mult,
+                                             "attack", 1.0, committed, targeted, posture))
 
     return intents
 
@@ -475,14 +874,21 @@ def intents_to_moves(intents, gs):
                           gs.angular_velocity, intent.num_ships)
         if angle is None: continue
         available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
-        send = min(intent.num_ships, available)
+        send = int(min(intent.num_ships, available))
         if send <= 0: continue
+        if intent.priority in ("expand", "attack"):
+            target_planet = gs.planet_by_id.get(intent.target_planet_id)
+            if target_planet is not None and send <= target_planet.ships:
+                continue
         moves.append([intent.from_planet_id, angle, send])
         already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
+        _target_ledger[intent.target_planet_id] = _target_ledger.get(intent.target_planet_id, 0) + send
     return moves
 
 # ── entry point ────────────────────────────────────────────────────────────────
 
 def agent(obs):
+    global _target_ledger
     gs = GameState(obs)
+    _refresh_target_ledger(gs)
     return intents_to_moves(plan_assignments(gs), gs)

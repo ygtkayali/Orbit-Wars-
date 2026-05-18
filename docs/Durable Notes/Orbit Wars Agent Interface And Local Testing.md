@@ -1,7 +1,7 @@
 # Orbit Wars Agent Interface And Local Testing
 
-Status: [[status-draft]]
-Type: [[idea-note]]
+Status: [[status-active]]
+Type: [[design-note]]
 Related: [[Data Inventory]], [[Data Validation Notes]], [[Orbit Wars Game Rules Reference]], [[Orbit Wars Submission And Monitoring Workflow]]
 Created: 16-05-2026
 Last Reviewed: 16-05-2026

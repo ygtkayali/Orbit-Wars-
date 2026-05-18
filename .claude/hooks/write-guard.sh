@@ -20,23 +20,13 @@ fi
 read_state() {
   if [[ -f "$STATE_FILE" ]]; then
     ACTIVE_SKILL=$(jq -r '.active_skill // "none"' "$STATE_FILE" 2>/dev/null || echo "none")
-    SKILL_ENTERED=$(jq -r '.skill_entered // false' "$STATE_FILE" 2>/dev/null || echo "false")
     GATE=$(jq -r '.gate_status // "none"' "$STATE_FILE" 2>/dev/null || echo "none")
     SCOPE=$(jq -r '.approved_scope // [] | join(",")' "$STATE_FILE" 2>/dev/null || echo "")
   else
     ACTIVE_SKILL="none"
-    SKILL_ENTERED="false"
     GATE="none"
     SCOPE=""
   fi
-}
-
-skill_not_entered_block() {
-  local skill="$1"
-  echo "BLOCKED: active_skill is '${skill}' but skill_entered is false." >&2
-  echo "Invoke the Skill tool with skill='${skill}' now." >&2
-  echo "As the first action inside the skill, set skill_entered: true in workflow-state.json." >&2
-  exit 2
 }
 
 # Durable note mutation gate
@@ -51,10 +41,6 @@ if echo "$REL_PATH" | grep -qE '^docs/' && ! echo "$REL_PATH" | grep -qE '^docs/
     echo "Update .claude/workflow-state.json or route through the correct skill." >&2
     exit 2
   fi
-
-  if [[ "$SKILL_ENTERED" != "true" ]]; then
-    skill_not_entered_block "$ACTIVE_SKILL"
-  fi
 fi
 
 # Implementation approval gate
@@ -62,10 +48,6 @@ if echo "$REL_PATH" | grep -qE '\.(ts|tsx|js|jsx|py|go|rs|java|rb|css|scss|html|
   read_state
 
   if [[ "$GATE" == "approved" && "$ACTIVE_SKILL" == "project-implementer" ]]; then
-    if [[ "$SKILL_ENTERED" != "true" ]]; then
-      skill_not_entered_block "$ACTIVE_SKILL"
-    fi
-
     if [[ -n "$SCOPE" ]]; then
       IN_SCOPE=false
       IFS=',' read -ra SCOPE_PATHS <<< "$SCOPE"

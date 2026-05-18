@@ -40,8 +40,8 @@ The repository owns local project documentation, competition references, bot ite
 | ------------------ | ------------------------------------------------------------------------------------------------ |
 | `docs/`            | Project documentation, workflow artifacts, and Orbit Wars competition notes                       |
 | `docs/In-flight/`  | Active handoffs, packets, reports, and review artifacts that still affect the next workflow step |
-| `orbit-wars/`      | Current Orbit Wars agent source folder                                                           |
-| `orbit-wars/main.py` | Competition-provided Nearest Planet Sniper baseline                                             |
+| `orbit-wars/`      | Layered agent package: `state.py`, `geometry.py`, `analysis.py`, `strategy.py`, `execution.py`, `main.py` |
+| `src/`             | ML pipeline library (features, modeling, pipeline, data) — reserved for phase 2 ML integration  |
 | `tests/`           | Local validation, replay, simulation, or regression checks, once created                         |
 
 ---
@@ -56,6 +56,28 @@ The repository owns local project documentation, competition references, bot ite
 | `docs/Tags/`            | Tag notes and managed label definitions, if used                  |
 | `docs/Archieved/Tasks/` | Distilled closeout summaries and archived workflow task artifacts |
 | `docs/Archieved/Notes/` | Archived notes retained for historical reference                  |
+
+
+## Initial Must-Read Documentation
+
+| Path | Purpose |
+| --- | --- |
+| `docs/Durable Notes/Orbit Wars Project Setup Snapshot.md` | Current setup snapshot and durable context index |
+| `docs/Durable Notes/Orbit Wars Competition Overview And Evaluation.md` | Competition objective, submission limits, and evaluation implications |
+| `docs/Durable Notes/Orbit Wars Game Rules Reference.md` | Game mechanics, observations, fleets, planets, comets, and strategy consequences |
+| `docs/Durable Notes/Orbit Wars Current Best Agent Baseline.md` | Current `main.py` baseline and comparison anchor |
+| `docs/Durable Notes/Orbit Wars Improvement Pipeline Process.md` | Required idea-to-comparison loop for new agent changes |
+
+## Durable Note Groups
+
+| Group | Notes |
+| --- | --- |
+| Current system | `Orbit Wars Agent Layered Pipeline.md`, `Orbit Wars Hybrid Agent Architecture.md`, `Orbit Wars Game State Observation Model.md`, `Orbit Wars Moving Target Geometry And Aiming.md`, `Orbit Wars Tactical Analysis Model.md`, `Orbit Wars Stage Strategy And Target Selection.md`, `Orbit Wars Intent Execution And Move Validation.md` |
+| Experiment workflow | `Orbit Wars Local Comparison Harness.md`, `Experiment Log.md`, `Orbit Wars Submission And Monitoring Workflow.md`, `Orbit Wars Artifact Index.md` |
+| Future work | `Orbit Wars Feature Family Inventory.md`, `Orbit Wars Policy Registry.md`, `Orbit Wars Improvement Candidate Backlog.md` |
+
+
+
 
 ---
 
