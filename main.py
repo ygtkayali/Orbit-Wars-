@@ -1,6 +1,6 @@
 import math
-from itertools import combinations
 from dataclasses import dataclass
+from itertools import combinations
 
 from kaggle_environments.envs.orbit_wars.orbit_wars import Planet, Fleet, CENTER, ROTATION_RADIUS_LIMIT
 
@@ -610,7 +610,6 @@ def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
     for group_size in range(2, min(max_group_size, len(candidates)) + 1):
         valid = []
         for group in combinations(candidates, group_size):
-            # Use full available ships for initial estimate (fastest possible travel)
             slowest_turns = max(
                 intercept_travel_turns(max(1, int(available)), src.x, src.y, target.id,
                                        gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
@@ -643,12 +642,14 @@ def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
             if remaining > 0 or len(allocation) < 2:
                 continue
 
-            # Recompute slowest with actual ships sent (fewer ships = slower)
-            actual_slowest = max(
+            arrival_times = [
                 intercept_travel_turns(ships, src.x, src.y, target.id,
                                        gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
                 for src, ships in allocation
-            )
+            ]
+            actual_slowest = max(arrival_times)
+            if target.owner != -1 and actual_slowest - min(arrival_times) > 1:
+                continue  # enemy planet: garrison regrows between waves; wait for tighter window
             adj2 = _race_adjusted_garrison(target, actual_slowest, gs.enemy_fleets, gs.planet_by_id,
                                            gs.orbiting_planet_ids, gs.angular_velocity)
             updated_need = _capture_need(target, actual_slowest, friendly_inbound, enemy_inbound,

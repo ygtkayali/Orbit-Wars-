@@ -25,6 +25,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from kaggle_environments import make
+from episode_parser import generate_report, parse_episode
 
 
 DEFAULT_AGENT = "main.py"
@@ -158,6 +159,16 @@ def _write_episode(out_dir, metrics, episode):
     return path
 
 
+def _write_parsed_report(out_dir, metrics, replay_path):
+    side = "P1" if metrics["new_idx"] == 1 else "P0"
+    data = parse_episode(str(replay_path), my_player=metrics["new_idx"])
+    report = generate_report(data)
+    path = out_dir / "parsed_reports" / f"seed{metrics['seed']:04d}_new{side}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(report, encoding="utf-8")
+    return path
+
+
 def _classify_losses(results):
     losses = [r for r in results if r["new_reward"] is not None and r["new_reward"] < 0]
     categories = {
@@ -253,11 +264,12 @@ def _report(results, errors, args, out_dir):
         lines.append("- None.")
     for r in worst:
         replay = r.get("replay_path", "")
+        parsed = r.get("parsed_report_path", "")
         lines.append(
             f"- seed `{r['seed']}` {r['side']}: final `{_fmt_signed(r['final_ship_delta'])}`, "
             f"turn100 `{_fmt_signed(r['snapshots'][100]['ship_delta'])}`, "
             f"turn350 `{_fmt_signed(r['snapshots'][350]['ship_delta'])}`, "
-            f"turns `{r['turns']}`, replay `{replay}`"
+            f"turns `{r['turns']}`, replay `{replay}`, parsed `{parsed}`"
         )
     lines.append("")
 
@@ -271,11 +283,12 @@ def _report(results, errors, args, out_dir):
         lines.append("- No losses had a positive turn-100 or turn-350 ship delta.")
     for r in sorted(collapse_rows, key=lambda x: x["final_ship_delta"])[:8]:
         replay = r.get("replay_path", "")
+        parsed = r.get("parsed_report_path", "")
         lines.append(
             f"- seed `{r['seed']}` {r['side']}: turn100 "
             f"`{_fmt_signed(r['snapshots'][100]['ship_delta'])}`, turn350 "
             f"`{_fmt_signed(r['snapshots'][350]['ship_delta'])}`, final "
-            f"`{_fmt_signed(r['final_ship_delta'])}`, replay `{replay}`"
+            f"`{_fmt_signed(r['final_ship_delta'])}`, replay `{replay}`, parsed `{parsed}`"
         )
     lines.append("")
 
@@ -293,7 +306,7 @@ def _report(results, errors, args, out_dir):
             lines.append("- Aggregate margins are positive by turn 350 and at final; inspect losses for tactical collapse cases.")
         else:
             lines.append("- Aggregate margins are negative before turn 350; prioritize early/mid stability before late finishing.")
-    lines.append("- Replays are saved for every clean game so individual losses can be parsed with `orbit-wars/episode_parser.py`.")
+    lines.append("- Replays and parsed reports are saved for every clean game.")
     lines.append("")
 
     if errors:
@@ -367,7 +380,9 @@ def main():
                 continue
             metrics = item["metrics"]
             replay_path = _write_episode(out_dir, metrics, item["episode"])
+            parsed_report_path = _write_parsed_report(out_dir, metrics, replay_path)
             metrics["replay_path"] = str(replay_path)
+            metrics["parsed_report_path"] = str(parsed_report_path)
             results.append(metrics)
             reward = metrics["new_reward"]
             outcome = "W" if reward and reward > 0 else ("L" if reward and reward < 0 else "D")

@@ -85,6 +85,14 @@ def _outcome_label(rewards: list, my_player: int | None = None) -> str:
     return base
 
 
+def _action_count(action) -> int:
+    if action is None:
+        return 0
+    if isinstance(action, list):
+        return len(action)
+    return 1
+
+
 # ── data structures ───────────────────────────────────────────────────────────
 @dataclass
 class LaunchEvent:
@@ -132,6 +140,20 @@ class TurnSnapshot:
     player_fleet_ships: dict  # player_id → ships in transit
     player_production: dict   # player_id → total production rate
     neutral_planets: int
+
+
+@dataclass
+class TurnSummary:
+    turn: int
+    actions: dict             # player_id → raw action list
+    action_counts: dict       # player_id → number of submitted moves
+    player_ships: dict        # player_id → total ships (planet + fleet)
+    player_planets: dict      # player_id → planet count
+    player_fleet_ships: dict  # player_id → ships in transit
+    player_fleet_counts: dict # player_id → active fleet count
+    player_production: dict   # player_id → total production rate
+    neutral_planets: int
+    active_fleets: int
 
 
 @dataclass
@@ -273,12 +295,14 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
     ownership_changes: list[OwnershipChange] = []
     eliminations: list[EliminationEvent]  = []
     snapshots: list[TurnSnapshot]         = []
+    turn_summaries: list[TurnSummary]     = []
 
     active_fleets: dict[int, dict]        = {}
     prev_owners: dict[int, int]           = {}
     prev_planet_counts: dict[int, int]    = {p: -1 for p in players}
     initial_obs                           = steps[0][0]["observation"]
     planet_ships_at_turn: dict[int, dict[int, int]] = {}
+    planet_states_at_turn: dict[int, dict[int, list]] = {}
 
     for t, step in enumerate(steps):
         obs     = step[0]["observation"]
@@ -286,18 +310,27 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
         fleets  = obs["fleets"]
         planet_map = {p_id(p): p for p in planets}
         planet_ships_at_turn[t] = {p_id(p): p_ships(p) for p in planets}
+        planet_states_at_turn[t] = {p_id(p): list(p) for p in planets}
+        actions = {
+            p: (step[p].get("action") if p < len(step) and isinstance(step[p], dict) else None)
+            for p in players
+        }
 
         # ownership changes
+        old_owners = dict(prev_owners)
         cur_owners = {p_id(p): p_owner(p) for p in planets}
+        changes_this_turn: dict[int, OwnershipChange] = {}
         if prev_owners:
             for pid, owner in cur_owners.items():
                 old = prev_owners.get(pid)
                 if old is not None and old != owner:
                     pl = planet_map[pid]
-                    ownership_changes.append(OwnershipChange(
+                    change = OwnershipChange(
                         turn=t, planet_id_=pid, production=p_prod(pl),
                         old_owner=old, new_owner=owner, ships_remaining=p_ships(pl),
-                    ))
+                    )
+                    ownership_changes.append(change)
+                    changes_this_turn[pid] = change
         prev_owners = cur_owners
 
         # fleet arrivals — fleets that vanished since last turn
@@ -307,13 +340,14 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
                 tpid = meta.get("target")
                 if tpid is not None and tpid in planet_map:
                     tp = planet_map[tpid]
-                    if meta["owner"] == p_owner(tp):
+                    change = changes_this_turn.get(tpid)
+                    old_owner = old_owners.get(tpid)
+                    if change is not None and change.new_owner == meta["owner"]:
+                        outcome = "captured"
+                    elif old_owner == meta["owner"] and p_owner(tp) == meta["owner"]:
                         outcome = "reinforced"
                     else:
-                        captured = any(
-                            c.turn == t and c.planet_id_ == tpid for c in ownership_changes
-                        )
-                        outcome = "captured" if captured else "repelled"
+                        outcome = "repelled"
                     ships_after = p_ships(tp)
                 else:
                     outcome, ships_after = "unknown", 0
@@ -346,6 +380,7 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
         p_ships_map: dict[int, int]  = {}
         p_planets_map: dict[int, int] = {}
         p_fleet_map: dict[int, int]  = {}
+        p_fleet_count_map: dict[int, int] = {}
         p_prod_map: dict[int, int]   = {}
         for p in players:
             planet_ships = sum(p_ships(pl) for pl in planets if p_owner(pl) == p)
@@ -353,6 +388,7 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
             p_ships_map[p]   = planet_ships + fleet_ships
             p_planets_map[p] = sum(1 for pl in planets if p_owner(pl) == p)
             p_fleet_map[p]   = fleet_ships
+            p_fleet_count_map[p] = sum(1 for fl in fleets if f_owner(fl) == p)
             p_prod_map[p]    = sum(p_prod(pl) for pl in planets if p_owner(pl) == p)
 
         for p in players:
@@ -370,6 +406,18 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
             player_fleet_ships=p_fleet_map,
             player_production=p_prod_map,
             neutral_planets=sum(1 for pl in planets if p_owner(pl) == -1),
+        ))
+        turn_summaries.append(TurnSummary(
+            turn=t,
+            actions=actions,
+            action_counts={p: _action_count(actions.get(p)) for p in players},
+            player_ships=p_ships_map,
+            player_planets=p_planets_map,
+            player_fleet_ships=p_fleet_map,
+            player_fleet_counts=p_fleet_count_map,
+            player_production=p_prod_map,
+            neutral_planets=sum(1 for pl in planets if p_owner(pl) == -1),
+            active_fleets=len(fleets),
         ))
 
     return {
@@ -390,7 +438,9 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
         "ownership_changes":    ownership_changes,
         "eliminations":         eliminations,
         "snapshots":            snapshots,
+        "turn_summaries":       turn_summaries,
         "planet_ships_at_turn": planet_ships_at_turn,
+        "planet_states_at_turn": planet_states_at_turn,
     }
 
 
@@ -584,6 +634,133 @@ def _trickle_attacks(launches: list[LaunchEvent],
     return lines
 
 
+def _finish_sources_for_turn(data: dict, turn: int, leader: int, victim: int, limit: int = 5) -> list[tuple]:
+    planet_states = data.get("planet_states_at_turn", {}).get(turn, {})
+    if not planet_states:
+        return []
+    leader_planets = [p for p in planet_states.values() if p_owner(p) == leader]
+    victim_planets = [p for p in planet_states.values() if p_owner(p) == victim]
+    options = []
+    for target in victim_planets:
+        for src in leader_planets:
+            dist = math.hypot(p_x(src) - p_x(target), p_y(src) - p_y(target))
+            eta = max(1, math.ceil(dist / _fleet_speed(max(1, p_ships(src)))))
+            projected_garrison = p_ships(target) + p_prod(target) * eta
+            margin = p_ships(src) - projected_garrison - 1
+            if margin <= 0:
+                continue
+            options.append((
+                margin, dist, eta,
+                p_id(src), p_ships(src),
+                p_id(target), p_ships(target), p_prod(target),
+            ))
+    return sorted(options, key=lambda x: (-x[0], x[1]))[:limit]
+
+
+def _finish_stall_windows(data: dict, min_window: int = 5) -> list[dict]:
+    summaries = data.get("turn_summaries", [])
+    if not summaries or data["meta"].get("num_players") != 2:
+        return []
+
+    players = list(range(data["meta"]["num_players"]))
+    windows = []
+    current = None
+
+    for s in summaries:
+        p0, p1 = players
+        ships0, ships1 = s.player_ships.get(p0, 0), s.player_ships.get(p1, 0)
+        prod0, prod1 = s.player_production.get(p0, 0), s.player_production.get(p1, 0)
+        if ships0 == ships1:
+            current = None
+            continue
+        leader, victim = (p0, p1) if ships0 > ships1 else (p1, p0)
+        leader_ships = s.player_ships.get(leader, 0)
+        victim_ships = s.player_ships.get(victim, 0)
+        leader_prod = s.player_production.get(leader, 0)
+        victim_prod = s.player_production.get(victim, 0)
+        finish_sources = _finish_sources_for_turn(data, s.turn, leader, victim, limit=3)
+        is_stall = (
+            s.player_planets.get(victim, 0) == 1
+            and s.action_counts.get(leader, 0) == 0
+            and s.active_fleets == 0
+            and leader_ships >= max(100, victim_ships * 5)
+            and leader_prod >= max(5, victim_prod * 3)
+            and bool(finish_sources)
+        )
+        if not is_stall:
+            current = None
+            continue
+        if current is None:
+            current = {
+                "start": s.turn,
+                "end": s.turn,
+                "leader": leader,
+                "victim": victim,
+                "sample_sources": finish_sources,
+                "leader_ships": leader_ships,
+                "victim_ships": victim_ships,
+                "leader_prod": leader_prod,
+                "victim_prod": victim_prod,
+            }
+            windows.append(current)
+        else:
+            current["end"] = s.turn
+
+    return [w for w in windows if w["end"] - w["start"] + 1 >= min_window]
+
+
+def _finish_stall_lines(data: dict, my_player: int | None = None) -> list[str]:
+    windows = _finish_stall_windows(data)
+    if not windows:
+        return ["  None detected."]
+    lines = []
+    for w in windows[:8]:
+        span = f"turns {w['start']}-{w['end']}" if w["start"] != w["end"] else f"turn {w['start']}"
+        lines.append(
+            f"  {span}: {_plabel(w['leader'], my_player)} idle with no fleets while "
+            f"{_plabel(w['victim'], my_player)} has one planet "
+            f"({w['leader_ships']} vs {w['victim_ships']} ships, "
+            f"prod {w['leader_prod']} vs {w['victim_prod']})"
+        )
+        for margin, dist, eta, src, src_ships, target, target_ships, target_prod in w["sample_sources"]:
+            lines.append(
+                f"    possible finish: #{src} ships={src_ships} -> #{target} "
+                f"garrison={target_ships}+{target_prod}/turn, eta~{eta}, "
+                f"dist={dist:.1f}, margin~{margin:.0f}"
+            )
+    return lines
+
+
+def _action_summary_lines(data: dict, my_player: int | None = None) -> list[str]:
+    summaries = data.get("turn_summaries", [])
+    players = list(range(data["meta"]["num_players"]))
+    if not summaries:
+        return ["  No turn summaries available."]
+    lines = []
+    for p in players:
+        action_turns = [s.turn for s in summaries if s.action_counts.get(p, 0) > 0]
+        last_action = action_turns[-1] if action_turns else "never"
+        longest_idle = 0
+        current_idle = 0
+        for s in summaries:
+            if s.action_counts.get(p, 0) == 0:
+                current_idle += 1
+                longest_idle = max(longest_idle, current_idle)
+            else:
+                current_idle = 0
+        lines.append(
+            f"  {_plabel(p, my_player)}: action turns={len(action_turns)}, "
+            f"last action={last_action}, longest idle streak={longest_idle}"
+        )
+    no_fleet_turns = [s.turn for s in summaries if s.active_fleets == 0]
+    if no_fleet_turns:
+        lines.append(
+            f"  No active fleets on {len(no_fleet_turns)}/{len(summaries)} turns "
+            f"(first={no_fleet_turns[0]}, last={no_fleet_turns[-1]})"
+        )
+    return lines
+
+
 def _diagnose(data: dict, my_player: int | None = None) -> list[str]:
     snapshots         = data["snapshots"]
     launches          = data["launches"]
@@ -654,6 +831,15 @@ def _diagnose(data: dict, my_player: int | None = None) -> list[str]:
             findings.append(
                 f"  {_plabel(p, my_player)}: "
                 f"{s0.player_ships.get(p, 0)} → {sN.player_ships.get(p, 0)}"
+            )
+
+    finish_stalls = _finish_stall_windows(data)
+    if finish_stalls:
+        findings.append(f"Finish-stall windows: {len(finish_stalls)}")
+        for w in finish_stalls[:3]:
+            findings.append(
+                f"  turns {w['start']}-{w['end']}: {_plabel(w['leader'], my_player)} "
+                f"idle/no-fleet with winning sources available"
             )
 
     return findings
@@ -753,6 +939,12 @@ def generate_report(data: dict, agent_log: list[AgentTurnLog] | None = None,
     # ── planet contention ─────────────────────────────────────────────────────
     section("CONTESTED PLANETS  (≥3 ownership changes)")
     lines.extend(_planet_contention(ownership_changes, orbiting_pids, my_player))
+
+    # ── action and stall analysis ─────────────────────────────────────────────
+    section("ACTION / STALL ANALYSIS")
+    lines.extend(_action_summary_lines(data, my_player))
+    lines.append("  Finish-stall candidates:")
+    lines.extend(_finish_stall_lines(data, my_player))
 
     # ── launch log ────────────────────────────────────────────────────────────
     section("LAUNCH LOG")
@@ -901,9 +1093,11 @@ def main() -> None:
             if isinstance(obj, dict):
                 return {k: ser(v) for k, v in obj.items()}
             return obj
-        out = {k: ser(v) if isinstance(v, list) else v for k, v in data.items()}
-        out.pop("initial_obs", None)
-        out.pop("planet_ships_at_turn", None)
+        out = {k: ser(v) for k, v in data.items()}
+        out["diagnostics"] = {
+            "finish_stall_windows": _finish_stall_windows(data),
+            "action_summary": _action_summary_lines(data, my_player),
+        }
         if agent_log is not None:
             out["agent_log"] = [ser(e) for e in agent_log]
         print(json.dumps(out, indent=2, default=str))
