@@ -1,141 +1,178 @@
-This brings me to a world view layer. We can built a logger or tracking function that each
-  turn records the game state, planet positions, planet faction, planet ship count etc. So 
-  the is this neutral planet useful question becomes checking the world view and seeing 
-  there are 4 other planets with high production etc. We use the functions like threat 
-  detection run on the data of world view. Its already whats going on but maybe this can be 
-  a discovery tool as well. the current trace logger could be useful here. However the 
-  complexity here is a problem. Writing down every move should not be its job so thats open 
-  
-  current coop is useless. Coop should be in attack and defense. For defense part its checking which planets need which resources and how to get them that. for offense the opposite but it should prioritze defense rather than offense so before attacking check if you are being attacked. 
-  
-  AFTER DESIGN CHANGE
-  
-  
-I'm thinking of separting this into different sections later on so for defensive weight 90% we would have an army wide consolidation mechanism etc
-Assumption introduced: assessment’s army-wide available-ship estimate mirrors the previous strategy reserve logic closely enough for directive selection, but this is still a heuristic and
-  should probably become a more explicit army-readiness section later.
-	
-	
+Ground Rules
 
+  - Baseline first: preserve current main.py:1 as the reference before any change.
+  - One responsibility per experiment.
+  - After each change:
+      - rtk python3 -m compileall main.py orbit_wars
+      - rtk python3 test_agent.py --n 1 --turns 20
+      - rtk python3 test_agent.py --n 5 --turns 150
+      - only if promising: full/default test_agent.py
+  - Promote only if there are 0E errors and the result improves or clearly fixes a known behavior without damaging win rate.
+  - If a step regresses hard, revert that step before moving on.
 
- 3. orbit_wars/strategy.py:60: action types are still just string priorities on Intent: "expand", "attack", "reinforce". SourceContext.allowed_actions uses "defend" and "support", but no
-     emitted intent has those action types. _source_priority_allows maps reinforce to support/defend, while execution only special-cases expand/attack. So the vocabulary is split across
-     layers and not enforcing a clean action contract.
-  4. orbit_wars/strategy.py:272: SourceContext is a good start, but local commander behavior is thin. role, local_priority, and reason mostly affect tracing; actual behavior is only
-     allowed_actions and reserve_mult. The planet is not choosing among directive-compatible local objectives; it is being included/excluded from global source-first assignment.
-  5. orbit_wars/strategy.py:798: _source_first_assignments is still globally source-first and target-blocking. Strongest planets act first, each takes one target, and targeted prevents later
-     commanders from considering the same target except in the cooperative fallback. That makes army-level coordination accidental and can starve locally ideal planets.
+  Section 1: Observability
 
+  1. Add optional tracing only.
+      - Failure concept: DEBUG_TRACE, trace list, stderr output.
+      - Responsibility: diagnostics only.
+      - Do not change decisions, scores, sends, reserves, or execution behavior.
+      - Keep default off unless running debug.
+      - Acceptance: identical or near-identical benchmark behavior; useful logs when enabled.
 
+  This should be first because later steps need visibility without mixing diagnostics into behavior.
 
+  Section 2: Target Reservation / Duplicate Attack Prevention
+  2. Reintroduce target-ledger grace.
 
-Bug 1 (CRITICAL): TARGET_CHECK_LIMIT=3 causes 20-turn paralysis
-  
-  What happens: Every source's top-3 ranked targets are always enemy planets with garrisons
-  too large to solo-capture. The capturable neutral planets (scores 10–90) are ranked 4th+
-  behind enemy opportunities (scores 100–440) and never reach the individual source check.
+  - Failure concept: _target_ledger_grace_until plus delayed cleanup in _refresh_target_ledger.
+  - Responsibility: cross-turn target reservation only.
+  - Keep it narrow: do not change execution reserve logic or group intent handling.
+  - Hypothesis: prevents repeated attacks when inbound detection briefly misses a just-launched fleet.
+  - Acceptance: no validation errors, no broad win-rate drop, fewer duplicate attacks in debug traces.
 
-  Evidence from trace:
-  Turn 38–52 (all turns identical pattern):
-  [attack] pool=15 targets (6 enemy, 9 neutral)
-    [coop #1]: no viable strike group
-    [coop #17]: no viable strike group
-    [coop #3]: no viable strike group
-    [coop #13]: no viable strike group
-  # Zero individual FIRE lines. Zero individual skip/hold lines either.
+  This is one of the safer concepts from the failed file.
 
-  There are no per-source FIRE, skip, or hold messages because available <= 0 produces a
-  silent continue, and _capture_option returning None produces a silent continue too. The only
-   trace output is from coop_needed. The coop pass also fails because even 3 combined sources
-  can't overcome enemy garrisons.
+  Section 3: Inbound ETA Analysis
+  3. Split inbound detection into _inbound_waves.
 
-  Root cause: assess_enemy_opportunities scores are in the 100-440 range;
-  assess_neutral_opportunities scores are in the 10-90 range. In _local_assessed_score, these
-  are compared on the same axis. Enemy planets always win. TARGET_CHECK_LIMIT=3 means neutral
-  planet slots 4+ are never seen by any source in any turn.
+  - Failure concept: _inbound_waves(...) and inbound_friendly_ships_near_eta(...).
+  - Responsibility: analysis data only.
+  - First step should preserve existing inbound_friendly_ships / inbound_enemy_ships totals exactly.
+  - Do not yet use near-ETA logic in strategy.
+  - Acceptance: compile/smoke/full behavior should be unchanged or effectively unchanged.
 
-  Meanwhile neutrals are easy wins:
-  Turn 53 situation:
-  [neutral] #14(prod=3): score=58.4  req=27  eta=4  contested=False
-  [neutral] #10(prod=3): score=20.8  req=43  eta=7  contested=False
-  These were capturable the whole time. The agent ignores them.
+  4. Use near-ETA friendly support only in one capture calculation.
+      - Responsibility: capture need analysis.
+      - Apply to cooperative or projected capture checks later, not globally at first.
+      - Hypothesis: avoids counting friendly fleets that arrive too early/late as useful support.
+      - Acceptance: fewer false captures, no expansion collapse.
 
-  ---
-  Bug 2 (CRITICAL): Execution sends 119 ships instead of planned 54, twice
+  Section 4: Stage / Posture Classification
+  5. Test late-stage neutral scarcity.
 
-  Turn 53:
-  [plan] [#0→#15]: FIRE 54 (avail=120, score=107.9)
-  [exec] #0→#15: MOVE 119 (action=strike_enemy)
-  Turn 54 (same target, next turn):
-  [plan] [#18→#15]: FIRE 54 (avail=99, score=104.6)
-  [exec] #18→#15: MOVE 119 (action=strike_enemy)
-  
-  Two different causes combine:
+  - Failure concept: LATE_NEUTRAL_FRACTION.
+  - Responsibility: game-stage classification only.
+  - Change only game_stage.
+  - Hypothesis: when neutrals are scarce, the agent should stop behaving like it is still in expansion mode.
+  - Risk: can starve remaining neutral expansion too early.
+  - Acceptance: mid/late snapshots improve without hurting early production.
 
-  2a. Execution ignores reserve. In intents_to_moves (execution.py:37):
-  available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
-  This uses full planet capacity minus already-committed-this-turn. The reserve computed by
-  the planner (_source_reserve) is not honored. For planet #18 with 120 ships and reserve=21,
-  planner has available_plan=99 but execution has available_exec=120. The orbital buffer then
-  gets applied: buffered = min(120, ceil(54 * 2.2)) = 119.
-  
-  2b. The ledger gets cleared, causing the planner to fire again the next turn.
-  _refresh_target_ledger (analysis.py:156) deletes a target's entry if
-  inbound_friendly_ships(tid, ...) == 0. The orbital inbound detection uses a ray-circle
-  intersection against the planet's orbital radius. If the fleet from turn 53 isn't matched to
-   planet #15 in turn 54's geometry check, the entry is deleted. Turn 54's planner then sees
-  fi[15]=0, computes needed=54 again, fires again. Execution again sends 119.
+  This should be isolated because stage changes affect almost every downstream decision.
 
-  The net result: 238 ships wasted on a planet with reinforce_capacity=339.
+  Section 5: Defense Logic
+  6. Extract current mid/late reinforcement loops into _defense_pass without changing behavior.
 
-  ---
-  Bug 3: Planner attacks enemy planets with reinforce_capacity=339 (vuln=0.13)
+  - Responsibility: refactor only.
+  - No source roles, no critical-source skipping yet.
+  - Acceptance: benchmark stays stable.
 
-  [enemy] #15(prod=3): score=147.7  vuln=0.13  reinforce=339  hold=0.61
+  7. Add critical threatened-planet prioritization.
+      - Failure concept: sort recipients critical first and allow critical planets to request help even when production math says “not worth defending.”
+      - Responsibility: reinforcement recipient ordering.
+      - Do not yet add source roles/security.
+      - Hypothesis: saves strategically important threatened planets that the current heuristic abandons.
+      - Acceptance: defense traces show useful saves; win rate does not drop.
+  8. Add “do not pull from another critical source.”
+      - Responsibility: reinforcement source eligibility.
+      - Hypothesis: avoids swapping one lost planet for another.
+      - Acceptance: fewer self-inflicted collapses during defense.
 
-  Assessment correctly identifies this as nearly unassailable (vuln=0.13 means 87% of nearby
-  forces are enemy). But _capture_option in strategy.py only checks projected garrison at
-  arrival; it doesn't consult reinforce_capacity. The scoring correctly discounts by
-  vulnerability, but 0.13 × 1630 base ≈ 147.7 still beats every neutral. The attack proceeds,
-  fails, and wastes 119 ships into a fortress.
+  Section 6: Source Context / Roles
+  9. Add SourceContext as read-only diagnostics.
 
-  ---
-  Bug 4 (Dead code): build_stage_config / StageConfig are never called
+  - Failure concept: source role classification, threat flags, security, exposed orbiting planets.
+  - Responsibility: classification only.
+  - Compute contexts and trace them, but do not use them to filter moves.
+  - Acceptance: no behavior change; traces are understandable.
 
-  strategy.py:159 defines build_stage_config and lines 118-127 define StageConfig. Neither is
-  called anywhere — plan_assignments uses build_decision_context which creates a
-  DecisionContext. This is leftover code from before the DecisionContext refactor.
+  10. Use source context only for reserves.
 
-  ---
-  Bug 5 (Dead code): defensive_pressure field is trace-only
+  - Failure concept: reserve_mult.
+  - Responsibility: source reserve sizing.
+  - Start with very conservative multipliers, not the full failed values.
+  - Hypothesis: exposed/threatened sources keep more ships without freezing the whole agent.
+  - Acceptance: defense improves, expansion does not collapse.
 
-  # strategy.py:518
-  Bug 4 (Dead code): build_stage_config / StageConfig are never called
+  11. Use source context for allowed priorities.
 
-  strategy.py:159 defines build_stage_config and lines 118-127 define StageConfig. Neither is called anywhere — plan_assignments uses build_decision_context which creates a DecisionContext.
-  This is leftover code from before the DecisionContext refactor.
+  - Responsibility: source eligibility.
+  - Apply only to clearly critical sources first: no outgoing attack/expand if source cannot survive.
+  - Defer broad role rules like EXPANDER, SUPPORT, and FRONT_ATTACKER until critical gating proves useful.
+  - Acceptance: fewer suicidal launches; no large drop in attack volume.
 
-  ---
-  Bug 5 (Dead code): defensive_pressure field is trace-only
+  Section 7: Target Scoring Bias
+  12. Add role target bias as a tiny nudge, not a hard planner.
 
-  # strategy.py:518
-  def defensive_pressure(src) -> float:
-      return src.net_threat
+  - Failure concept: _role_target_bias.
+  - Responsibility: target ranking only.
+  - Start with one role, probably FRONT_DEFENDER preferring close targets.
+  - Do not add all role multipliers at once.
+  - Hypothesis: exposed/front planets choose local, coherent targets instead of distant opportunities.
+  - Acceptance: target choices improve in traces; benchmark holds.
 
-  source_pressure = defensive_pressure(src) is computed in build_source_contexts and stored in SourceContext.defensive_pressure. It is read exactly once — in _trace_sources for the pressure=
-   field. No decision logic ever reads src_ctx.defensive_pressure. The function does nothing except rename net_threat.
+  This is riskier because previous ranking changes regressed. Keep it late and small.
 
-  Same pattern: SourceRole.SNIPER, SNEAK_ATTACKER, and CONSOLIDATOR are defined in the enum but never assigned in build_source_contexts. Dead constants.
+  Section 8: Capture Sizing / Buffers
+  13. Move static/orbital buffering into planning, one target type at a time.
 
-  ---
-  Bug 6 (Responsibility violation): Execution re-derives strategic stage
+  - Failure concept: _buffered_capture_send.
+  - Responsibility: planned send size.
+  - Start with orbiting targets only, because moving-target under-send is a concrete mechanical issue.
+  - Do not yet change execution validation.
+  - Acceptance: fewer failed orbiting captures, no massive over-send behavior.
 
-  execution.py:29:
-  stage = game_stage(gs)
+  14. Then test static high-production buffer.
 
-  Execution calls game_stage independently to decide the orbital buffer multiplier. The stage is already computed by assessment in SituationReport.stage. The correct path is to pass
-  report.stage through to execution. Having execution independently assess strategic state violates the pipeline you described: assessment → strategy → execution.
+  - Responsibility: non-orbiting high-production capture sizing.
+  - The failed version used a global STATIC_BUFFER_MULT; current main.py only buffers static high-prod planets early.
+  - Hypothesis: broader static buffering may improve captures, but it risks overcommitting ships.
+  - Acceptance: capture success improves without draining sources.
 
-  _orbital_buffer_mult itself is defined in strategy.py and imported into execution.py. Strategy concepts leaking into execution.
+  Section 9: Cooperative Capture
+  15. Fix cooperative capture math before group intent structure.
 
+  - Failure concept: _operation_capture_need.
+  - Responsibility: analysis/strategy validation only.
+  - Use it inside _local_strike_group to validate selected groups.
+  - Do not change Intent to list-valued fields yet.
+  - Acceptance: cooperative groups are still emitted as separate simple intents, with better viability checks.
 
+  16. Only then consider grouped Intent.
+
+  - Failure concept: Intent.from_planet_id and num_ships can be lists.
+  - Responsibility: intent representation and execution.
+  - This is a high-risk interface change. Defer unless separate intents cannot represent coordinated sends reliably.
+  - Acceptance: no malformed moves, no validation errors, no behavior regression.
+
+  Section 10: Execution Validation
+  17. Add execution-time projected capture checks last.
+
+  - Failure concept: intents_to_moves recomputes operation viability before emitting moves.
+  - Responsibility: final safety gate only.
+  - Risk: execution can silently drop strategically valid moves if the check disagrees with planner assumptions.
+  - Start in trace-only mode: log would-drop cases but still send.
+  - Then enable dropping only if logs prove the planner is producing invalid attacks.
+  - Acceptance: fewer wasteful moves without suppressing good expansion/attack volume.
+
+  Recommended Order
+
+  1. Tracing.
+  2. Target-ledger grace.
+  3. Inbound waves with no behavior change.
+  4. Near-ETA support in one capture path.
+  5. Neutral-scarcity late-stage test.
+  6. Defense pass refactor.
+  7. Critical defense recipient priority.
+  8. Critical-source protection.
+  9. Source context diagnostics.
+  10. Reserve multiplier for critical/exposed sources.
+  11. Minimal allowed-priority gating.
+  12. One small role target bias.
+  13. Orbiting capture buffer in planning.
+  14. Static high-prod buffer.
+  15. Cooperative capture viability check.
+  16. Grouped intents only if still needed.
+  17. Execution projected-capture dropping last, preferably after trace-only evidence.
+
+  The biggest lesson from failure_main.py: the ideas are not all bad, but it combined planner classification, target ranking, send sizing, grouped execution, and final validation in one
+  jump. The safer path is to first add observability and analysis helpers, then defense, then source roles, then target ranking, then execution changes.

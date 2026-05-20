@@ -1,8 +1,12 @@
 import math
+import sys
 from dataclasses import dataclass
 from itertools import combinations
 
 from kaggle_environments.envs.orbit_wars.orbit_wars import Planet, Fleet, CENTER, ROTATION_RADIUS_LIMIT
+
+# ── tracing ───────────────────────────────────────────────────────────────────
+DEBUG_TRACE = False
 
 # ── cross-turn target reservation ledger ──────────────────────────────────────
 _target_ledger: dict[int, int] = {}  # target_planet_id → ships committed in previous turns
@@ -474,12 +478,39 @@ def combat_posture(gs):
     return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)
 
 
-def plan_assignments(gs):
+def plan_assignments(gs, trace=None):
     posture = combat_posture(gs)
     stage   = game_stage(gs)
-    if stage == "early": return _assignments_early(gs)
-    if stage == "mid":   return _assignments_mid(gs, posture)
-    return _assignments_late(gs, posture)
+    if trace is not None:
+        trace.append(
+            f"[plan] turn={gs.turn} stage={stage} posture={posture.mode}"
+            f" retention_mult={posture.retention_mult:.2f} enemy_only={posture.enemy_only}"
+            f" advantage={posture.advantage:.2f} prod_share={posture.prod_share:.2f}"
+            f" ship_share={posture.ship_share:.2f} available_ratio={posture.available_ratio:.2f}"
+            f" my={len(gs.my_planets)}p enemy={len(gs.enemy_planets)}p"
+            f" neutral={len(gs.neutral_planets)}p"
+        )
+        _trace_threats(gs, trace)
+    if stage == "early": return _assignments_early(gs, trace)
+    if stage == "mid":   return _assignments_mid(gs, posture, trace)
+    return _assignments_late(gs, posture, trace)
+
+
+def _trace_threats(gs, trace):
+    any_threat = False
+    for planet in gs.my_planets:
+        tl, eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id,
+                              gs.orbiting_planet_ids, gs.angular_velocity)
+        if tl > 0:
+            already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id,
+                                             gs.orbiting_planet_ids, gs.angular_velocity)
+            trace.append(
+                f"  [threat] #{planet.id}(prod={planet.production}):"
+                f" net={tl - already:.0f} eta={eta}"
+            )
+            any_threat = True
+    if not any_threat:
+        trace.append("  [threat] none")
 
 
 def defensive_pressure(gs):
@@ -739,7 +770,8 @@ def score_target(target, src, available, gs, stage):
 
 
 def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
-                               enemy_awareness, committed=None, targeted=None, posture=None):
+                               enemy_awareness, committed=None, targeted=None, posture=None,
+                               trace=None):
     if committed is None:
         committed = {p.id: 0 for p in gs.my_planets}
     if targeted is None:
@@ -747,6 +779,15 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
 
     stage       = game_stage(gs)
     finish_mode = posture is not None and posture.mode in ("finish", "press")
+
+    if trace is not None:
+        trace.append(
+            f"[{priority}] pool={len(target_pool)}"
+            f" ({sum(1 for t in target_pool if t.owner == -1)} neutral,"
+            f" {sum(1 for t in target_pool if t.owner != -1)} enemy)"
+            f" retention_floor={retention_floor} retention_mult={retention_mult:.2f}"
+            f" enemy_awareness={enemy_awareness}"
+        )
 
     target_ids = [t.id for t in target_pool]
     friendly_inbound = {
@@ -784,25 +825,48 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
         )
 
         fired = False
-        for target, _ in scored[:TARGET_CHECK_LIMIT]:
+        for target, score in scored[:TARGET_CHECK_LIMIT]:
             option = _capture_option(target, src, available, fi, enemy_inbound,
                                      planned_support, enemy_awareness, gs)
             if option is None:
                 if target.id not in targeted and target.id not in seen_coop:
                     coop_needed.append(target)
                     seen_coop.add(target.id)
+                if trace is not None:
+                    trace.append(
+                        f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
+                        f" (avail={available:.0f}, score={score:.1f},"
+                        f" target_ships={target.ships}, target_prod={target.production})"
+                    )
                 continue
             needed, _ = option
             if aim_angle(src.x, src.y, src.radius, target.id,
                          gs.planet_by_id, gs.orbiting_planet_ids,
                          gs.angular_velocity, needed) is None:
+                if trace is not None:
+                    trace.append(
+                        f"  [#{src.id}->{target.id}]: aim_angle failed"
+                        f" (needed={needed}, score={score:.1f})"
+                    )
                 continue
             intents.append(Intent(src.id, target.id, needed, priority))
             committed[src.id] = committed.get(src.id, 0) + needed
             planned_support[target.id] = planned_support.get(target.id, 0) + needed
             targeted.add(target.id)
+            if trace is not None:
+                trace.append(
+                    f"  [#{src.id}->{target.id}]: FIRE {needed}"
+                    f" (avail={available:.0f}, score={score:.1f},"
+                    f" target_ships={target.ships}, target_prod={target.production})"
+                )
             fired = True
             break
+        if trace is not None and not fired and scored:
+            tried = ",".join(f"#{t.id}({s:.1f})" for t, s in scored[:TARGET_CHECK_LIMIT])
+            trace.append(
+                f"  [#{src.id}]: no fire"
+                f" (avail={available:.0f}, reserve={reserve:.0f}, tried {tried})"
+            )
 
     # Cooperative pass for targets that couldn't be solo-captured
     for target in coop_needed:
@@ -810,29 +874,40 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
             continue
         group_cap = _use_local_strike_group(target, gs, stage, posture)
         if group_cap <= 0:
+            if trace is not None:
+                trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
             continue
         fi = {} if finish_mode else friendly_inbound
         selected = _local_strike_group(target, gs, committed, retention_floor, retention_mult,
                                        fi, enemy_inbound, planned_support, enemy_awareness,
                                        max_group_size=group_cap)
         if selected is None:
+            if trace is not None:
+                trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
             continue
         for src, ships in selected:
             intents.append(Intent(src.id, target.id, ships, priority))
             committed[src.id] = committed.get(src.id, 0) + ships
         planned_support[target.id] = planned_support.get(target.id, 0) + sum(ships for _, ships in selected)
         targeted.add(target.id)
+        if trace is not None:
+            trace.append(
+                f"  [coop #{target.id}]: FIRE group"
+                f" {[(src.id, ships) for src, ships in selected]}"
+                f" total={sum(ships for _, ships in selected)}"
+            )
 
     return intents
 
 
-def _assignments_early(gs):
+def _assignments_early(gs, trace=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
-    return _source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25, committed)
+    return _source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25,
+                                     committed, trace=trace)
 
 
-def _assignments_mid(gs, posture):
+def _assignments_mid(gs, posture, trace=None):
     retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted, intents = set(), []
@@ -844,7 +919,13 @@ def _assignments_mid(gs, posture):
         if net <= 0: continue
         needed = int(net) + 1
         if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+            if trace is not None:
+                trace.append(
+                    f"[defense] #{planet.id}: not worth defending"
+                    f" (prod={planet.production}, needed={needed})"
+                )
             continue
+        sent_total = 0
         for src in sorted([p for p in gs.my_planets if p.id != planet.id],
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
@@ -858,14 +939,27 @@ def _assignments_mid(gs, posture):
             intents.append(Intent(src.id, planet.id, send, "reinforce"))
             committed[src.id] += send
             needed -= send
+            sent_total += send
+        if trace is not None:
+            if sent_total > 0:
+                trace.append(
+                    f"[defense] #{planet.id}: sent {sent_total}"
+                    f" (net_threat={net:.0f}, enemy_eta={enemy_eta})"
+                )
+            else:
+                trace.append(
+                    f"[defense] #{planet.id}: threatened (net={net:.0f})"
+                    " but no source available in time"
+                )
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(_source_first_assignments(gs, targets, RETENTION_MID, retention_mult,
-                                             "attack", 0.5, committed, targeted, posture))
+                                             "attack", 0.5, committed, targeted, posture,
+                                             trace=trace))
     return intents
 
 
-def _assignments_late(gs, posture):
+def _assignments_late(gs, posture, trace=None):
     retention_mult = posture.retention_mult
     committed = {p.id: 0 for p in gs.my_planets}
     targeted, intents = set(), []
@@ -877,7 +971,13 @@ def _assignments_late(gs, posture):
         if net <= 0: continue
         needed = int(net) + 1
         if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+            if trace is not None:
+                trace.append(
+                    f"[defense] #{planet.id}: not worth defending"
+                    f" (prod={planet.production}, needed={needed})"
+                )
             continue
+        sent_total = 0
         for src in sorted([p for p in gs.my_planets if p.id != planet.id],
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
@@ -891,21 +991,40 @@ def _assignments_late(gs, posture):
             intents.append(Intent(src.id, planet.id, send, "reinforce"))
             committed[src.id] += send
             needed -= send
+            sent_total += send
+        if trace is not None:
+            if sent_total > 0:
+                trace.append(
+                    f"[defense] #{planet.id}: sent {sent_total}"
+                    f" (net_threat={net:.0f}, enemy_eta={enemy_eta})"
+                )
+            else:
+                trace.append(
+                    f"[defense] #{planet.id}: threatened (net={net:.0f})"
+                    " but no source available in time"
+                )
 
     retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
     intents.extend(_source_first_assignments(gs, gs.enemy_planets, retention_floor, retention_mult,
-                                             "attack", 1.0, committed, targeted, posture))
+                                             "attack", 1.0, committed, targeted, posture,
+                                             trace=trace))
 
     return intents
 
 # ── execution ──────────────────────────────────────────────────────────────────
 
-def intents_to_moves(intents, gs):
+def intents_to_moves(intents, gs, trace=None):
     moves, already_committed = [], {}
     stage = game_stage(gs)
     for intent in intents:
         src = gs.planet_by_id.get(intent.from_planet_id)
-        if src is None: continue
+        if src is None:
+            if trace is not None:
+                trace.append(
+                    f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                    " DROPPED source missing"
+                )
+            continue
         available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
         send_count = intent.num_ships
         if intent.target_planet_id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0:
@@ -928,16 +1047,39 @@ def intents_to_moves(intents, gs):
             angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
                               gs.planet_by_id, gs.orbiting_planet_ids,
                               gs.angular_velocity, send_count)
-        if angle is None: continue
+        if angle is None:
+            if trace is not None:
+                trace.append(
+                    f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                    f" DROPPED aim_angle failed (planned={intent.num_ships})"
+                )
+            continue
         send = int(min(send_count, available))
-        if send <= 0: continue
+        if send <= 0:
+            if trace is not None:
+                trace.append(
+                    f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                    f" DROPPED no ships available (available={available})"
+                )
+            continue
         if intent.priority in ("expand", "attack"):
             target_planet = gs.planet_by_id.get(intent.target_planet_id)
             if target_planet is not None and send <= target_planet.ships:
+                if trace is not None:
+                    trace.append(
+                        f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                        f" DROPPED insufficient send"
+                        f" (send={send}, target_ships={target_planet.ships})"
+                    )
                 continue
         moves.append([intent.from_planet_id, angle, send])
         already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
         _target_ledger[intent.target_planet_id] = _target_ledger.get(intent.target_planet_id, 0) + send
+        if trace is not None:
+            trace.append(
+                f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                f" MOVE {send} (priority={intent.priority})"
+            )
     return moves
 
 # ── entry point ────────────────────────────────────────────────────────────────
@@ -946,4 +1088,10 @@ def agent(obs):
     global _target_ledger
     gs = GameState(obs)
     _refresh_target_ledger(gs)
-    return intents_to_moves(plan_assignments(gs), gs)
+    trace = [] if DEBUG_TRACE else None
+    intents = plan_assignments(gs, trace)
+    moves = intents_to_moves(intents, gs, trace)
+    if DEBUG_TRACE and trace:
+        print(f"\n=== Turn {gs.turn} ===", file=sys.stderr)
+        print("\n".join(trace), file=sys.stderr)
+    return moves
