@@ -420,6 +420,11 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
             active_fleets=len(fleets),
         ))
 
+    never_arrived_ships = {
+        p: sum(m["ships"] for m in active_fleets.values() if m["owner"] == p)
+        for p in players
+    }
+
     return {
         "meta": {
             "id":               ep.get("id"),
@@ -432,15 +437,16 @@ def parse_episode(path: str, my_player: int | None = None) -> dict:
             "angular_velocity": angular_velocity,
             "orbiting_pids":    sorted(orbiting_pids),
         },
-        "initial_obs":          initial_obs,
-        "launches":             launches,
-        "arrivals":             arrivals,
-        "ownership_changes":    ownership_changes,
-        "eliminations":         eliminations,
-        "snapshots":            snapshots,
-        "turn_summaries":       turn_summaries,
-        "planet_ships_at_turn": planet_ships_at_turn,
+        "initial_obs":           initial_obs,
+        "launches":              launches,
+        "arrivals":              arrivals,
+        "ownership_changes":     ownership_changes,
+        "eliminations":          eliminations,
+        "snapshots":             snapshots,
+        "turn_summaries":        turn_summaries,
+        "planet_ships_at_turn":  planet_ships_at_turn,
         "planet_states_at_turn": planet_states_at_turn,
+        "never_arrived_ships":   never_arrived_ships,
     }
 
 
@@ -494,7 +500,8 @@ def _stage_breakdown(launches: list[LaunchEvent], players: list[int],
 
 
 def _arrival_efficiency(arrivals: list[ArrivalEvent], players: list[int],
-                        my_player: int | None = None) -> list[str]:
+                        my_player: int | None = None,
+                        never_arrived_ships: dict | None = None) -> list[str]:
     lines = []
     for p in players:
         pa = [a for a in arrivals if a.player == p]
@@ -506,11 +513,14 @@ def _arrival_efficiency(arrivals: list[ArrivalEvent], players: list[int],
         reinf = [a for a in pa if a.outcome == "reinforced"]
         cap_r = 100 * len(cap) / total if total else 0
         lost  = sum(a.ships for a in rep)
+        never = (never_arrived_ships or {}).get(p, 0)
+        never_str = f"  never_arrived={never}" if never else ""
         lines.append(
             f"  {_plabel(p, my_player)}: {total} arrivals  "
             f"captured={len(cap)} ({cap_r:.0f}%)  "
             f"reinforced={len(reinf)}  "
             f"repelled={len(rep)} ({lost} ships wasted)"
+            f"{never_str}"
         )
     return lines
 
@@ -631,6 +641,119 @@ def _trickle_attacks(launches: list[LaunchEvent],
             f"  {_plabel(player, my_player)} → #{target}: "
             f"{len(window)}× in {span}  ({total} ships total)"
         )
+    return lines
+
+
+def _launch_type(launch: LaunchEvent, planet_states_at_turn: dict) -> str:
+    """'reinforce' if target was owned by the launching player at launch time, else 'attack'."""
+    if launch.target_planet is None:
+        return "unknown"
+    state = planet_states_at_turn.get(launch.turn, {}).get(launch.target_planet)
+    if state is None:
+        return "unknown"
+    return "reinforce" if p_owner(state) == launch.player else "attack"
+
+
+def _launch_mix(launches: list[LaunchEvent], planet_states_at_turn: dict,
+                players: list[int], my_player: int | None = None) -> list[str]:
+    """Attack vs own-planet-reinforce breakdown by stage and 30-turn windows."""
+    lines = []
+
+    # by stage
+    for p in players:
+        pl = [l for l in launches if l.player == p]
+        if not pl:
+            continue
+        lines.append(f"  {_plabel(p, my_player)}:")
+        for sg in ("early", "mid", "late"):
+            sg_l = [l for l in pl if l.stage == sg]
+            if not sg_l:
+                continue
+            atk = [l for l in sg_l if _launch_type(l, planet_states_at_turn) == "attack"]
+            rnf = [l for l in sg_l if _launch_type(l, planet_states_at_turn) == "reinforce"]
+            n   = len(atk) + len(rnf)
+            pct = f"{100 * len(atk) // n}% atk" if n else "—"
+            lines.append(
+                f"    {sg.upper():5s}: attack={len(atk):3d} ({sum(l.ships for l in atk):5d}s)  "
+                f"reinforce={len(rnf):3d} ({sum(l.ships for l in rnf):5d}s)  {pct}"
+            )
+
+    # by 30-turn window for each player — highlights intra-stage shifts
+    all_turns = [l.turn for l in launches]
+    if not all_turns:
+        return lines
+    max_turn  = max(all_turns)
+    window    = 30
+    windows   = list(range(0, max_turn + window, window))
+
+    lines.append("")
+    for p in players:
+        pl = [l for l in launches if l.player == p]
+        if not pl:
+            continue
+        lines.append(f"  {_plabel(p, my_player)} by {window}-turn window:")
+        prev_pct: int | None = None
+        for w in windows:
+            wl = [l for l in pl if w <= l.turn < w + window]
+            if not wl:
+                continue
+            atk = [l for l in wl if _launch_type(l, planet_states_at_turn) == "attack"]
+            rnf = [l for l in wl if _launch_type(l, planet_states_at_turn) == "reinforce"]
+            n   = len(atk) + len(rnf)
+            pct = 100 * len(atk) // n if n else 100
+            flag = ""
+            if prev_pct is not None and prev_pct - pct >= 30:
+                flag = "  ◄ shift"
+            elif pct < 50:
+                flag = "  ◄ reinf-dominant"
+            lines.append(
+                f"    t={w:3d}–{w+window-1:3d}: attack={len(atk):3d} ({sum(l.ships for l in atk):5d}s)  "
+                f"reinforce={len(rnf):3d} ({sum(l.ships for l in rnf):5d}s)  {pct}%{flag}"
+            )
+            prev_pct = pct
+    return lines
+
+
+def _cooperative_strikes(launches: list[LaunchEvent], planet_ships_at_turn: dict,
+                         players: list[int], my_player: int | None = None) -> list[str]:
+    """Detect ≥2 sources from the same player hitting the same target on the same turn."""
+    groups: dict = defaultdict(list)
+    for l in launches:
+        if l.target_planet is not None:
+            groups[(l.player, l.turn, l.target_planet)].append(l)
+
+    strikes = sorted(
+        [(k, v) for k, v in groups.items() if len(v) >= 2],
+        key=lambda x: (-len(x[1]), x[0][1]),
+    )
+    if not strikes:
+        return ["  None detected."]
+
+    summary: dict[int, dict] = {p: {"total": 0, "powered": 0} for p in players}
+    lines = []
+    for (player, turn, target), group in strikes[:25]:
+        total_ships = sum(l.ships for l in group)
+        garrison    = planet_ships_at_turn.get(turn, {}).get(target, 0)
+        powered     = total_ships > garrison
+        summary[player]["total"] += 1
+        if powered:
+            summary[player]["powered"] += 1
+        tag = "ok" if powered else "UP"
+        lines.append(
+            f"  {_plabel(player, my_player)} → #{target:<3} t={turn:3d}: "
+            f"{len(group)}src  {total_ships:4d}s  garr={garrison:<4d}  [{tag}]"
+        )
+    if len(strikes) > 25:
+        lines.append(f"  ... ({len(strikes) - 25} more not shown)")
+
+    lines.append("")
+    for p in players:
+        s = summary[p]
+        if s["total"] > 0:
+            lines.append(
+                f"  {_plabel(p, my_player)}: {s['total']} coop strikes  "
+                f"({s['powered']} powered / {s['total'] - s['powered']} underpowered)"
+            )
     return lines
 
 
@@ -928,13 +1051,22 @@ def generate_report(data: dict, agent_log: list[AgentTurnLog] | None = None,
     section("STAGE BREAKDOWN")
     lines.append(_stage_breakdown(launches, players, my_player))
 
+    # ── launch mix ────────────────────────────────────────────────────────────
+    section("LAUNCH MIX  (attack vs own-planet reinforce)")
+    lines.extend(_launch_mix(launches, data.get("planet_states_at_turn", {}), players, my_player))
+
     # ── arrival efficiency ────────────────────────────────────────────────────
     section("ARRIVAL EFFICIENCY")
-    lines.extend(_arrival_efficiency(arrivals, players, my_player))
+    lines.extend(_arrival_efficiency(arrivals, players, my_player,
+                                     never_arrived_ships=data.get("never_arrived_ships")))
 
     # ── trickle attack detection ──────────────────────────────────────────────
     section(f"TRICKLE ATTACKS  (≥{TRICKLE_MIN}× underpowered on same target within {TRICKLE_WINDOW} turns)")
     lines.extend(_trickle_attacks(launches, planet_ships_at_turn, my_player))
+
+    # ── cooperative strikes ───────────────────────────────────────────────────
+    section("COOPERATIVE STRIKES  (≥2 sources → same target same turn)")
+    lines.extend(_cooperative_strikes(launches, planet_ships_at_turn, players, my_player))
 
     # ── planet contention ─────────────────────────────────────────────────────
     section("CONTESTED PLANETS  (≥3 ownership changes)")

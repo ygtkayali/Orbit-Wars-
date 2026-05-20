@@ -2,8 +2,8 @@
   "phase": "implementation",
   "active_skill": "project-implementer",
   "gate_status": "approved",
-  "approved_scope": ["main.py", "test_agent.py", "orbit-wars/episode_parser.py"],
+  "approved_scope": ["main.py", "orbit_wars/", "view_game.py"],
   "verification_required": false,
   "verification_done": false,
-  "state_set_at": "2026-05-17T14:00:00Z"
+  "state_set_at": "2026-05-20T00:00:00Z"
 }

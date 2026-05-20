@@ -7,6 +7,8 @@ Usage:
     python view_game.py --seed 7
     python view_game.py --seed 7 --p0 main.py --p1 old_top_agent.py
     python view_game.py --seed 7 --out /tmp/my_game.html
+    python view_game.py --seed 7 --trace trace.txt          # P0 trace
+    python view_game.py --seed 7 --trace trace.txt --trace-player 1
 """
 
 import argparse
@@ -28,6 +30,10 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="HTML output path (default: temp file)")
     ap.add_argument("--width",  type=int, default=900)
     ap.add_argument("--height", type=int, default=700)
+    ap.add_argument("--trace", default=None, metavar="FILE",
+                    help="Write agent stderr trace to FILE instead of losing it")
+    ap.add_argument("--trace-player", type=int, default=0, choices=[0, 1],
+                    help="Which player's trace to capture (default: 0)")
     args = ap.parse_args()
 
     BLUE  = "\033[94m"
@@ -59,6 +65,18 @@ def main() -> None:
     print(f"done — {turns} turns")
     print(f"  {_result(rewards[0], p0_label)}")
     print(f"  {_result(rewards[1], p1_label)}")
+
+    if args.trace:
+        player_idx = args.trace_player
+        lines = []
+        for step_logs in env.logs:
+            if player_idx < len(step_logs):
+                stderr = step_logs[player_idx].get("stderr", "")
+                if stderr:
+                    lines.append(stderr)
+        with open(args.trace, "w") as fh:
+            fh.write("".join(lines))
+        print(f"trace  → {args.trace}  ({len(lines)} turns logged)")
 
     html = env.render(mode="html", width=args.width, height=args.height)
 
