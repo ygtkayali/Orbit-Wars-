@@ -10,17 +10,7 @@ Ground Rules
   - Promote only if there are 0E errors and the result improves or clearly fixes a known behavior without damaging win rate.
   - If a step regresses hard, revert that step before moving on.
 
-  Section 1: Observability
-
-  1. Add optional tracing only.
-      - Failure concept: DEBUG_TRACE, trace list, stderr output.
-      - Responsibility: diagnostics only.
-      - Do not change decisions, scores, sends, reserves, or execution behavior.
-      - Keep default off unless running debug.
-      - Acceptance: identical or near-identical benchmark behavior; useful logs when enabled.
-
-  This should be first because later steps need visibility without mixing diagnostics into behavior.
-
+  
   Section 2: Target Reservation / Duplicate Attack Prevention
   2. Reintroduce target-ledger grace.
 
@@ -30,23 +20,7 @@ Ground Rules
   - Hypothesis: prevents repeated attacks when inbound detection briefly misses a just-launched fleet.
   - Acceptance: no validation errors, no broad win-rate drop, fewer duplicate attacks in debug traces.
 
-  This is one of the safer concepts from the failed file.
-
-  Section 3: Inbound ETA Analysis
-  3. Split inbound detection into _inbound_waves.
-
-  - Failure concept: _inbound_waves(...) and inbound_friendly_ships_near_eta(...).
-  - Responsibility: analysis data only.
-  - First step should preserve existing inbound_friendly_ships / inbound_enemy_ships totals exactly.
-  - Do not yet use near-ETA logic in strategy.
-  - Acceptance: compile/smoke/full behavior should be unchanged or effectively unchanged.
-
-  4. Use near-ETA friendly support only in one capture calculation.
-      - Responsibility: capture need analysis.
-      - Apply to cooperative or projected capture checks later, not globally at first.
-      - Hypothesis: avoids counting friendly fleets that arrive too early/late as useful support.
-      - Acceptance: fewer false captures, no expansion collapse.
-
+  
   Section 4: Stage / Posture Classification
   5. Test late-stage neutral scarcity.
 
@@ -60,11 +34,6 @@ Ground Rules
   This should be isolated because stage changes affect almost every downstream decision.
 
   Section 5: Defense Logic
-  6. Extract current mid/late reinforcement loops into _defense_pass without changing behavior.
-
-  - Responsibility: refactor only.
-  - No source roles, no critical-source skipping yet.
-  - Acceptance: benchmark stays stable.
 
   7. Add critical threatened-planet prioritization.
       - Failure concept: sort recipients critical first and allow critical planets to request help even when production math says “not worth defending.”

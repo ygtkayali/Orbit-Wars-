@@ -290,13 +290,21 @@ def surplus_ships(planet, retention_floor):
 
 
 def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    return sum(
+        ships for _, ships in _inbound_waves(
+            planet_id, fleets, planet_by_id, orbiting_planet_ids, angular_velocity
+        )
+    )
+
+
+def _inbound_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
     target = planet_by_id.get(planet_id)
     if target is None:
-        return 0
+        return []
     is_orbiting = (orbiting_planet_ids is not None
                    and planet_id in orbiting_planet_ids
                    and angular_velocity != 0.0)
-    total = 0
+    waves = []
     for fleet in fleets:
         dx, dy = math.cos(fleet.angle), math.sin(fleet.angle)
         to_tx, to_ty = target.x - fleet.x, target.y - fleet.y
@@ -332,8 +340,8 @@ def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, an
             dist = math.hypot(to_tx, to_ty)
             if dist / fleet_speed(fleet.ships) > MAX_INBOUND_ETA:
                 continue
-            total += fleet.ships
-    return total
+            waves.append((math.ceil(dist / fleet_speed(fleet.ships)), fleet.ships))
+    return waves
 
 
 def inbound_friendly_ships(planet_id, my_fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
@@ -342,6 +350,17 @@ def inbound_friendly_ships(planet_id, my_fleets, planet_by_id, orbiting_planet_i
 
 def inbound_enemy_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
     return _inbound_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+
+
+def inbound_friendly_ships_near_eta(planet_id, my_fleets, planet_by_id, arrival_eta,
+                                    orbiting_planet_ids=None, angular_velocity=0.0,
+                                    window=1):
+    return sum(
+        ships for eta, ships in _inbound_waves(
+            planet_id, my_fleets, planet_by_id, orbiting_planet_ids, angular_velocity
+        )
+        if abs(eta - arrival_eta) <= window
+    )
 
 
 def _refresh_target_ledger(gs):
@@ -391,6 +410,17 @@ ORBITAL_BUFFER_MULT_EARLY = 2.5   # ships multiplier for orbiting targets in ear
 ORBITAL_BUFFER_MULT_MID   = 2.2
 ORBITAL_BUFFER_MULT_LATE  = 1.8
 ORBITAL_BUFFER_AV_REF     = 0.025  # reference angular velocity for scaling (rad/turn)
+SECURITY_HALFLIFE          = 30.0
+EXPOSED_SECURITY_THRESHOLD = 0.60
+
+
+class SourceRole:
+    LOCAL_DEFENDER = "local_defender"
+    FRONT_DEFENDER = "front_defender"
+    SUPPORT = "support"
+    EXPANDER = "expander"
+    FRONT_ATTACKER = "front_attacker"
+    BALANCED = "balanced"
 
 
 @dataclass
@@ -410,6 +440,21 @@ class Posture:
     ship_share: float
     available_ratio: float
     advantage: float
+
+
+@dataclass
+class SourceContext:
+    planet_id: int
+    role: str
+    allowed_priorities: tuple
+    reserve_mult: float
+    is_orbiting: bool
+    is_threatened: bool
+    is_exposed: bool
+    is_critical: bool
+    security: float
+    net_threat: float
+    reason: str
 
 
 def _my_prod_ratio(gs):
@@ -478,9 +523,104 @@ def combat_posture(gs):
     return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)
 
 
+def _security_at(x, y, gs):
+    ally_w = sum(
+        (p.production + 0.05 * p.ships) * math.exp(-distance(p.x, p.y, x, y) / SECURITY_HALFLIFE)
+        for p in gs.my_planets
+    )
+    enemy_w = sum(
+        (p.production + 0.05 * p.ships) * math.exp(-distance(p.x, p.y, x, y) / SECURITY_HALFLIFE)
+        for p in gs.enemy_planets
+    )
+    enemy_w += sum(
+        0.05 * f.ships * math.exp(-distance(f.x, f.y, x, y) / SECURITY_HALFLIFE)
+        for f in gs.enemy_fleets
+    )
+    total = ally_w + enemy_w
+    return ally_w / total if total > 1e-9 else 0.5
+
+
+def _classify_source(src, gs, stage, posture, any_exposed_orbiting):
+    tl, _ = threat_info(src, gs.enemy_fleets, gs.planet_by_id,
+                        gs.orbiting_planet_ids, gs.angular_velocity)
+    already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id,
+                                     gs.orbiting_planet_ids, gs.angular_velocity)
+    net_threat = max(0.0, tl - already)
+    is_orbiting = src.id in gs.orbiting_planet_ids
+    security = _security_at(src.x, src.y, gs)
+    is_exposed = is_orbiting and security < EXPOSED_SECURITY_THRESHOLD
+    is_threatened = net_threat > 0
+
+    is_critical = False
+    if is_threatened:
+        req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id,
+                                 gs.orbiting_planet_ids, gs.angular_velocity)
+        is_critical = req > (src.ships + already)
+
+    if is_threatened:
+        role = SourceRole.FRONT_DEFENDER if is_orbiting else SourceRole.LOCAL_DEFENDER
+        if is_critical:
+            return SourceContext(src.id, role, (), 1.25,
+                                 is_orbiting, True, is_exposed, True, security, net_threat,
+                                 f"critical net_threat={net_threat:.0f} req>{src.ships}+{already}")
+        return SourceContext(src.id, role, ("attack", "expand", "reinforce"), 1.10,
+                             is_orbiting, True, is_exposed, False, security, net_threat,
+                             f"threatened net={net_threat:.0f} survivable")
+    if is_exposed:
+        return SourceContext(src.id, SourceRole.FRONT_DEFENDER,
+                             ("expand", "attack", "reinforce"), 1.15,
+                             True, False, True, False, security, 0.0,
+                             f"orbiting exposed security={security:.2f}")
+    if (not is_orbiting) and any_exposed_orbiting and posture.mode not in ("finish", "press"):
+        return SourceContext(src.id, SourceRole.SUPPORT,
+                             ("reinforce", "expand", "attack"), 1.05,
+                             False, False, False, False, security, 0.0,
+                             "safe back source near exposed orbiting front")
+    if stage == "early":
+        return SourceContext(src.id, SourceRole.EXPANDER,
+                             ("expand", "attack"), 1.0,
+                             is_orbiting, False, False, False, security, 0.0,
+                             "early expansion")
+    if posture.mode in ("finish", "press"):
+        role = SourceRole.FRONT_ATTACKER if is_orbiting else SourceRole.BALANCED
+        return SourceContext(src.id, role, ("attack", "expand"), 1.0,
+                             is_orbiting, False, False, False, security, 0.0,
+                             f"posture={posture.mode}")
+    return SourceContext(src.id, SourceRole.BALANCED,
+                         ("attack", "expand", "reinforce"), 1.0,
+                         is_orbiting, False, False, False, security, 0.0,
+                         "default")
+
+
+def _build_source_contexts(gs, stage, posture):
+    any_exposed_orbiting = any(
+        (p.id in gs.orbiting_planet_ids)
+        and _security_at(p.x, p.y, gs) < EXPOSED_SECURITY_THRESHOLD
+        for p in gs.my_planets
+    )
+    return {
+        p.id: _classify_source(p, gs, stage, posture, any_exposed_orbiting)
+        for p in gs.my_planets
+    }
+
+
+def _trace_sources(source_contexts, trace):
+    for ctx in sorted(source_contexts.values(), key=lambda c: c.planet_id):
+        trace.append(
+            f"  [source] #{ctx.planet_id}: role={ctx.role}"
+            f" allowed={','.join(ctx.allowed_priorities) or '-'}"
+            f" reserve_mult={ctx.reserve_mult:.1f}"
+            f" security={ctx.security:.2f}"
+            f" orbiting={ctx.is_orbiting} exposed={ctx.is_exposed}"
+            f" threatened={ctx.is_threatened} critical={ctx.is_critical}"
+            f" ({ctx.reason})"
+        )
+
+
 def plan_assignments(gs, trace=None):
     posture = combat_posture(gs)
     stage   = game_stage(gs)
+    source_contexts = _build_source_contexts(gs, stage, posture)
     if trace is not None:
         trace.append(
             f"[plan] turn={gs.turn} stage={stage} posture={posture.mode}"
@@ -491,9 +631,10 @@ def plan_assignments(gs, trace=None):
             f" neutral={len(gs.neutral_planets)}p"
         )
         _trace_threats(gs, trace)
-    if stage == "early": return _assignments_early(gs, trace)
-    if stage == "mid":   return _assignments_mid(gs, posture, trace)
-    return _assignments_late(gs, posture, trace)
+        _trace_sources(source_contexts, trace)
+    if stage == "early": return _assignments_early(gs, trace, source_contexts)
+    if stage == "mid":   return _assignments_mid(gs, posture, trace, source_contexts)
+    return _assignments_late(gs, posture, trace, source_contexts)
 
 
 def _trace_threats(gs, trace):
@@ -620,7 +761,7 @@ def _capture_option(target, src, available, friendly_inbound, enemy_inbound, pla
     return needed, travel_turns
 
 
-def _source_reserve(src, retention_floor, retention_mult, gs):
+def _source_reserve(src, retention_floor, retention_mult, gs, src_ctx=None):
     req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     garrison_reserve = max(0.0, req - already)
@@ -633,11 +774,16 @@ def _source_reserve(src, retention_floor, retention_mult, gs):
         prod_factor = RETENTION_PROD_FACTOR_OPENING
     else:
         prod_factor = RETENTION_PROD_FACTOR
-    base = max(retention_floor * min(retention_mult, 1.0), src.production * prod_factor)
+    local_mult = src_ctx.reserve_mult if src_ctx is not None else 1.0
+    base = max(
+        retention_floor * min(retention_mult, 1.0) * local_mult,
+        src.production * prod_factor * local_mult,
+    )
     return max(base, garrison_reserve)
 
 
-def _local_group_sources(target, gs, committed, retention_floor, retention_mult):
+def _local_group_sources(target, gs, committed, retention_floor, retention_mult,
+                         source_contexts=None):
     nearby = sorted(
         gs.my_planets,
         key=lambda p: distance(p.x, p.y, target.x, target.y),
@@ -654,7 +800,8 @@ def _local_group_sources(target, gs, committed, retention_floor, retention_mult)
             continue
         if crosses_sun(src.x, src.y, target.x, target.y):
             continue
-        reserve = _source_reserve(src, retention_floor, retention_mult, gs)
+        src_ctx = source_contexts.get(src.id) if source_contexts else None
+        reserve = _source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
         available = src.ships - committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -665,8 +812,10 @@ def _local_group_sources(target, gs, committed, retention_floor, retention_mult)
 
 def _local_strike_group(target, gs, committed, retention_floor, retention_mult,
                         friendly_inbound, enemy_inbound, planned_support, enemy_awareness,
-                        max_group_size=LOCAL_STRIKE_GROUP_SIZE):
-    candidates = _local_group_sources(target, gs, committed, retention_floor, retention_mult)
+                        max_group_size=LOCAL_STRIKE_GROUP_SIZE,
+                        source_contexts=None):
+    candidates = _local_group_sources(target, gs, committed, retention_floor, retention_mult,
+                                      source_contexts)
     if len(candidates) < 2:
         return None
 
@@ -771,7 +920,7 @@ def score_target(target, src, available, gs, stage):
 
 def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
                                enemy_awareness, committed=None, targeted=None, posture=None,
-                               trace=None):
+                               trace=None, source_contexts=None):
     if committed is None:
         committed = {p.id: 0 for p in gs.my_planets}
     if targeted is None:
@@ -811,7 +960,8 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
                      reverse=True)
 
     for src in sources:
-        reserve   = _source_reserve(src, retention_floor, retention_mult, gs)
+        src_ctx = source_contexts.get(src.id) if source_contexts else None
+        reserve   = _source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
         available = src.ships - committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -880,7 +1030,8 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
         fi = {} if finish_mode else friendly_inbound
         selected = _local_strike_group(target, gs, committed, retention_floor, retention_mult,
                                        fi, enemy_inbound, planned_support, enemy_awareness,
-                                       max_group_size=group_cap)
+                                       max_group_size=group_cap,
+                                       source_contexts=source_contexts)
         if selected is None:
             if trace is not None:
                 trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
@@ -900,18 +1051,16 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
     return intents
 
 
-def _assignments_early(gs, trace=None):
+def _assignments_early(gs, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
     return _source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25,
-                                     committed, trace=trace)
+                                     committed, trace=trace, source_contexts=source_contexts)
 
 
-def _assignments_mid(gs, posture, trace=None):
-    retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
-    committed = {p.id: 0 for p in gs.my_planets}
-    targeted, intents = set(), []
-
+def _defense_pass(gs, retention_floor, retention_mult, committed, trace=None,
+                  source_contexts=None):
+    intents = []
     for planet in gs.my_planets:
         tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
         already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
@@ -929,7 +1078,8 @@ def _assignments_mid(gs, posture, trace=None):
         for src in sorted([p for p in gs.my_planets if p.id != planet.id],
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
-            reserve = _source_reserve(src, RETENTION_MID, retention_mult, gs)
+            src_ctx = source_contexts.get(src.id) if source_contexts else None
+            reserve = _source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
             available = src.ships - committed[src.id] - reserve
             send = min(available, needed)
             if send <= 0: continue
@@ -951,63 +1101,34 @@ def _assignments_mid(gs, posture, trace=None):
                     f"[defense] #{planet.id}: threatened (net={net:.0f})"
                     " but no source available in time"
                 )
+    return intents
+
+
+def _assignments_mid(gs, posture, trace=None, source_contexts=None):
+    retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
+    committed = {p.id: 0 for p in gs.my_planets}
+    targeted = set()
+    intents = _defense_pass(gs, RETENTION_MID, retention_mult, committed, trace,
+                            source_contexts)
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(_source_first_assignments(gs, targets, RETENTION_MID, retention_mult,
                                              "attack", 0.5, committed, targeted, posture,
-                                             trace=trace))
+                                             trace=trace, source_contexts=source_contexts))
     return intents
 
 
-def _assignments_late(gs, posture, trace=None):
+def _assignments_late(gs, posture, trace=None, source_contexts=None):
     retention_mult = posture.retention_mult
     committed = {p.id: 0 for p in gs.my_planets}
-    targeted, intents = set(), []
-
-    for planet in gs.my_planets:
-        tl, enemy_eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        net = tl - already
-        if net <= 0: continue
-        needed = int(net) + 1
-        if planet.production == 0 or needed > planet.production * gs.turns_remaining:
-            if trace is not None:
-                trace.append(
-                    f"[defense] #{planet.id}: not worth defending"
-                    f" (prod={planet.production}, needed={needed})"
-                )
-            continue
-        sent_total = 0
-        for src in sorted([p for p in gs.my_planets if p.id != planet.id],
-                          key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
-            if needed <= 0: break
-            reserve = _source_reserve(src, RETENTION_LATE, retention_mult, gs)
-            available = src.ships - committed[src.id] - reserve
-            send = min(available, needed)
-            if send <= 0: continue
-            dist = distance(src.x, src.y, planet.x, planet.y)
-            if travel_time(send, dist) > enemy_eta:
-                break
-            intents.append(Intent(src.id, planet.id, send, "reinforce"))
-            committed[src.id] += send
-            needed -= send
-            sent_total += send
-        if trace is not None:
-            if sent_total > 0:
-                trace.append(
-                    f"[defense] #{planet.id}: sent {sent_total}"
-                    f" (net_threat={net:.0f}, enemy_eta={enemy_eta})"
-                )
-            else:
-                trace.append(
-                    f"[defense] #{planet.id}: threatened (net={net:.0f})"
-                    " but no source available in time"
-                )
+    targeted = set()
+    intents = _defense_pass(gs, RETENTION_LATE, retention_mult, committed, trace,
+                            source_contexts)
 
     retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
     intents.extend(_source_first_assignments(gs, gs.enemy_planets, retention_floor, retention_mult,
                                              "attack", 1.0, committed, targeted, posture,
-                                             trace=trace))
+                                             trace=trace, source_contexts=source_contexts))
 
     return intents
 
