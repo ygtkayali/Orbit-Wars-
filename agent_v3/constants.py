@@ -1,0 +1,10 @@
+from kaggle_environments.envs.orbit_wars.orbit_wars import CENTER
+
+SUN_X = CENTER
+SUN_Y = CENTER
+SUN_RADIUS = 10.0
+MAX_FLEET_SPEED = 6.0
+TOTAL_TURNS = 500
+LAUNCH_CLEARANCE = 0.1
+AIM_ITERATIONS = 10
+AIM_TURN_WINDOW = 6

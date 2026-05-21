@@ -2,8 +2,8 @@
   "phase": "implementation",
   "active_skill": "project-implementer",
   "gate_status": "approved",
-  "approved_scope": ["main.py", "orbit_wars/", "view_game.py"],
+  "approved_scope": ["agent_v3/", "tests/agent_v3/", "agent_v3_runner.py", "view_game.py"],
   "verification_required": false,
   "verification_done": false,
-  "state_set_at": "2026-05-20T00:00:00Z"
+  "state_set_at": "2026-05-21T00:00:00Z"
 }

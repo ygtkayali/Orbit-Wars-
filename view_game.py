@@ -36,6 +36,9 @@ def main() -> None:
                     help="Which player's trace to capture (default: 0)")
     args = ap.parse_args()
 
+    if args.trace:
+        os.environ["AGENT_V3_EXPLAIN"] = "1"
+
     BLUE  = "\033[94m"
     RED   = "\033[91m"
     GREEN = "\033[92m"
