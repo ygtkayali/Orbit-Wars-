@@ -412,6 +412,19 @@ ORBITAL_BUFFER_MULT_LATE  = 1.8
 ORBITAL_BUFFER_AV_REF     = 0.025  # reference angular velocity for scaling (rad/turn)
 SECURITY_HALFLIFE          = 30.0
 EXPOSED_SECURITY_THRESHOLD = 0.60
+ROLE_BIAS_CLOSE_RADIUS = 55.0
+ROLE_BIAS_FRONT_DEFENDER_CLOSE_MAX = 6.0
+ROLE_BIAS_FRONT_DEFENDER_CLOSE_FRAC = 0.06
+ROLE_BIAS_SUPPORT_CLOSE_RADIUS = 30.0
+ROLE_BIAS_SUPPORT_CLOSE_MAX = 1.0
+ROLE_BIAS_SUPPORT_CLOSE_FRAC = 0.01
+ROLE_BIAS_LOCAL_DEFENDER_CLOSE_RADIUS = 28.0
+ROLE_BIAS_LOCAL_DEFENDER_CLOSE_MAX = 3.0
+ROLE_BIAS_LOCAL_DEFENDER_CLOSE_FRAC = 0.035
+ROLE_BIAS_EXPANDER_NEUTRAL_RADIUS = 65.0
+ROLE_BIAS_EXPANDER_NEUTRAL_MAX = 5.0
+ROLE_BIAS_EXPANDER_NEUTRAL_FRAC = 0.05
+ROLE_BIAS_EXPANDER_PROD_BONUS = 0.25
 
 
 class SourceRole:
@@ -602,6 +615,43 @@ def _build_source_contexts(gs, stage, posture):
         p.id: _classify_source(p, gs, stage, posture, any_exposed_orbiting)
         for p in gs.my_planets
     }
+
+
+def _role_target_score(raw_score, src_ctx, target, src):
+    if raw_score <= 0 or src_ctx is None:
+        return raw_score, ""
+    if src_ctx.role == SourceRole.SUPPORT:
+        d = distance(src.x, src.y, target.x, target.y)
+        if d >= ROLE_BIAS_SUPPORT_CLOSE_RADIUS:
+            return raw_score, ""
+        nudge = min(ROLE_BIAS_SUPPORT_CLOSE_MAX,
+                    raw_score * ROLE_BIAS_SUPPORT_CLOSE_FRAC)
+        return raw_score + nudge, f" support raw={raw_score:.1f} +{nudge:.1f}"
+    if src_ctx.role == SourceRole.LOCAL_DEFENDER:
+        d = distance(src.x, src.y, target.x, target.y)
+        if d >= ROLE_BIAS_LOCAL_DEFENDER_CLOSE_RADIUS:
+            return raw_score, ""
+        nudge = min(ROLE_BIAS_LOCAL_DEFENDER_CLOSE_MAX,
+                    raw_score * ROLE_BIAS_LOCAL_DEFENDER_CLOSE_FRAC)
+        return raw_score + nudge, f" local raw={raw_score:.1f} +{nudge:.1f}"
+    if src_ctx.role == SourceRole.EXPANDER and target.owner == -1:
+        d = distance(src.x, src.y, target.x, target.y)
+        if d >= ROLE_BIAS_EXPANDER_NEUTRAL_RADIUS:
+            return raw_score, ""
+        nudge = min(
+            ROLE_BIAS_EXPANDER_NEUTRAL_MAX,
+            raw_score * ROLE_BIAS_EXPANDER_NEUTRAL_FRAC
+            + target.production * ROLE_BIAS_EXPANDER_PROD_BONUS,
+        )
+        return raw_score + nudge, f" exp raw={raw_score:.1f} +{nudge:.1f}"
+    if src_ctx.role != SourceRole.FRONT_DEFENDER or not src_ctx.is_exposed:
+        return raw_score, ""
+    d = distance(src.x, src.y, target.x, target.y)
+    if d >= ROLE_BIAS_CLOSE_RADIUS:
+        return raw_score, ""
+    nudge = min(ROLE_BIAS_FRONT_DEFENDER_CLOSE_MAX,
+                raw_score * ROLE_BIAS_FRONT_DEFENDER_CLOSE_FRAC)
+    return raw_score + nudge, f" front raw={raw_score:.1f} +{nudge:.1f}"
 
 
 def _trace_sources(source_contexts, trace):
@@ -961,6 +1011,16 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
 
     for src in sources:
         src_ctx = source_contexts.get(src.id) if source_contexts else None
+        # Source eligibility: skip sources whose role does not allow this priority
+        if src_ctx is not None and src_ctx.allowed_priorities and priority not in src_ctx.allowed_priorities:
+            if trace is not None:
+                trace.append(f"  [#{src.id}]: skip {priority} (role={src_ctx.role} allowed={','.join(src_ctx.allowed_priorities)})")
+            continue
+        if src_ctx is not None and not src_ctx.allowed_priorities:
+            # critical source: no outgoing allowed
+            if trace is not None:
+                trace.append(f"  [#{src.id}]: skip {priority} (CRITICAL, no outgoing)")
+            continue
         reserve   = _source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
         available = src.ships - committed.get(src.id, 0) - reserve
         if available <= 0:
@@ -968,14 +1028,21 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
 
         fi = {} if finish_mode else friendly_inbound
 
+        def _biased_score(t):
+            raw = score_target(t, src, available, gs, stage)
+            return _role_target_score(raw, src_ctx, t, src)
+
         scored = sorted(
-            [(t, score_target(t, src, available, gs, stage)) for t in target_pool if t.id not in targeted],
+            [(t, score, bias_note)
+             for t in target_pool
+             if t.id not in targeted
+             for score, bias_note in [_biased_score(t)]],
             key=lambda x: x[1],
             reverse=True,
         )
 
         fired = False
-        for target, score in scored[:TARGET_CHECK_LIMIT]:
+        for target, score, bias_note in scored[:TARGET_CHECK_LIMIT]:
             option = _capture_option(target, src, available, fi, enemy_inbound,
                                      planned_support, enemy_awareness, gs)
             if option is None:
@@ -986,7 +1053,8 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
                     trace.append(
                         f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
                         f" (avail={available:.0f}, score={score:.1f},"
-                        f" target_ships={target.ships}, target_prod={target.production})"
+                        f" target_ships={target.ships}, target_prod={target.production}"
+                        f"{bias_note})"
                     )
                 continue
             needed, _ = option
@@ -996,7 +1064,7 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
                 if trace is not None:
                     trace.append(
                         f"  [#{src.id}->{target.id}]: aim_angle failed"
-                        f" (needed={needed}, score={score:.1f})"
+                        f" (needed={needed}, score={score:.1f}{bias_note})"
                     )
                 continue
             intents.append(Intent(src.id, target.id, needed, priority))
@@ -1007,12 +1075,13 @@ def _source_first_assignments(gs, target_pool, retention_floor, retention_mult, 
                 trace.append(
                     f"  [#{src.id}->{target.id}]: FIRE {needed}"
                     f" (avail={available:.0f}, score={score:.1f},"
-                    f" target_ships={target.ships}, target_prod={target.production})"
+                    f" target_ships={target.ships}, target_prod={target.production}"
+                    f"{bias_note})"
                 )
             fired = True
             break
         if trace is not None and not fired and scored:
-            tried = ",".join(f"#{t.id}({s:.1f})" for t, s in scored[:TARGET_CHECK_LIMIT])
+            tried = ",".join(f"#{t.id}({s:.1f}{b})" for t, s, b in scored[:TARGET_CHECK_LIMIT])
             trace.append(
                 f"  [#{src.id}]: no fire"
                 f" (avail={available:.0f}, reserve={reserve:.0f}, tried {tried})"

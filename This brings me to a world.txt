@@ -145,3 +145,6 @@ Ground Rules
 
   The biggest lesson from failure_main.py: the ideas are not all bad, but it combined planner classification, target ranking, send sizing, grouped execution, and final validation in one
   jump. The safer path is to first add observability and analysis helpers, then defense, then source roles, then target ranking, then execution changes.
+
+-----
+Critical sources should get friendly inbound in that term. Depending on the threat level adjust the inbound quantity. Look more for the inbound because currently it doesn't work quite well. 
