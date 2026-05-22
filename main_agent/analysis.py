@@ -133,6 +133,7 @@ def _inbound_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, an
                 if t_far <= 0.0:
                     continue                # orbit entirely behind the fleet
                 # fleet inside orbital shell — use current planet position
+                # TODO(known-bug): should project via t_far; system depends on undercount.
             else:
                 if t_near <= 0.0:
                     continue

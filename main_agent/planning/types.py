@@ -9,7 +9,8 @@ class Intent:
     from_planet_id:   int
     target_planet_id: int
     num_ships:        int
-    priority:         str  # "expand" | "attack" | "reinforce"
+    priority:         str          # "expand" | "attack" | "reinforce"
+    group_id:         int = None   # set for coop members; shared across the group
 
 
 @dataclass
@@ -19,12 +20,13 @@ class AssignmentContext:
     Replaces the previous bag of 5 implicit kwargs (committed, targeted,
     friendly_inbound, enemy_inbound, planned_support).
     """
-    committed:        dict
+    committed:        dict                                       # planning view: += needed
     targeted:         set
     friendly_inbound: dict
     enemy_inbound:    dict
     planned_support:  dict = field(default_factory=dict)
     intents:          list = field(default_factory=list)
+    exec_committed:   dict = field(default_factory=dict)          # exec view: += actual send (= buffered)
 
     @classmethod
     def fresh(cls, gs, target_pool, committed=None, targeted=None):

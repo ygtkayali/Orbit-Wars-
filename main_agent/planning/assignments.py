@@ -1,3 +1,4 @@
+from ..buffering import buffered_send
 from ..geometry import aim_angle
 from ..posture import game_stage
 from ..scoring import biased_score
@@ -92,13 +93,20 @@ def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy
                         f" (needed={needed}, score={score:.1f}{bias_note})"
                     )
                 continue
-            ctx.intents.append(Intent(src.id, target.id, needed, priority))
+            # Planner tracks two counters per source:
+            #  - committed (+= needed): planning view, drives subsequent decisions.
+            #  - exec_committed (+= send): execution view, caps the buffered send
+            #    so it matches what the executor will actually have available.
+            cap = src.ships - ctx.exec_committed.get(src.id, 0)
+            send = buffered_send(needed, src, target.id, gs, stage, cap)
+            ctx.intents.append(Intent(src.id, target.id, send, priority))
             ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
+            ctx.exec_committed[src.id] = ctx.exec_committed.get(src.id, 0) + send
             ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed
             ctx.targeted.add(target.id)
             if trace is not None:
                 trace.append(
-                    f"  [#{src.id}->{target.id}]: FIRE {needed}"
+                    f"  [#{src.id}->{target.id}]: FIRE {send} (need={needed})"
                     f" (avail={available:.0f}, score={score:.1f},"
                     f" target_ships={target.ships}, target_prod={target.production}"
                     f"{bias_note})"
@@ -134,14 +142,22 @@ def _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy
             if trace is not None:
                 trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
             continue
-        for src, ships in selected:
-            ctx.intents.append(Intent(src.id, target.id, ships, priority))
-            ctx.committed[src.id] = ctx.committed.get(src.id, 0) + ships
-        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(ships for _, ships in selected)
+        # Per-member buffering. Same dual-counter scheme as solo: planning
+        # commits track `ships`; exec_committed tracks buffered send.
+        buffered_members = []
+        for src_obj, ships in selected:
+            cap = src_obj.ships - ctx.exec_committed.get(src_obj.id, 0)
+            send = buffered_send(ships, src_obj, target.id, gs, stage, cap)
+            buffered_members.append((src_obj, ships, send))
+        for src_obj, ships, send in buffered_members:
+            ctx.intents.append(Intent(src_obj.id, target.id, send, priority, group_id=target.id))
+            ctx.committed[src_obj.id] = ctx.committed.get(src_obj.id, 0) + ships
+            ctx.exec_committed[src_obj.id] = ctx.exec_committed.get(src_obj.id, 0) + send
+        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(s for _, s, _ in buffered_members)
         ctx.targeted.add(target.id)
         if trace is not None:
             trace.append(
                 f"  [coop #{target.id}]: FIRE group"
-                f" {[(src.id, ships) for src, ships in selected]}"
-                f" total={sum(ships for _, ships in selected)}"
+                f" {[(src_obj.id, send) for src_obj, _, send in buffered_members]}"
+                f" total={sum(send for _, _, send in buffered_members)}"
             )
