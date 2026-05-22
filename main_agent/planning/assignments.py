@@ -9,10 +9,10 @@ from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
 
 
-def source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
+def source_first_assignments(gs, view, target_pool, retention_floor, retention_mult, priority,
                               enemy_awareness, pending, committed=None, targeted=None,
                               posture=None, trace=None, source_contexts=None):
-    ctx = AssignmentContext.fresh(gs, target_pool, pending, committed, targeted)
+    ctx = AssignmentContext.fresh(gs, view, target_pool, pending, committed, targeted)
     stage       = game_stage(gs)
     finish_mode = posture is not None and posture.mode in ("finish", "press")
 
@@ -25,14 +25,14 @@ def source_first_assignments(gs, target_pool, retention_floor, retention_mult, p
             f" enemy_awareness={enemy_awareness}"
         )
 
-    coop_needed = _solo_pass(gs, target_pool, retention_floor, retention_mult, priority,
+    coop_needed = _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
                              enemy_awareness, ctx, stage, finish_mode, trace, source_contexts)
-    _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+    _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts)
     return ctx.intents
 
 
-def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy_awareness,
+def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, trace, source_contexts):
     coop_needed = []
     seen_coop = set()
@@ -51,7 +51,7 @@ def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy
             if trace is not None:
                 trace.append(f"  [#{src.id}]: skip {priority} (CRITICAL, no outgoing)")
             continue
-        reserve   = source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
+        reserve   = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
         available = src.ships - ctx.committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -62,7 +62,7 @@ def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy
             [(t, score, bias_note)
              for t in target_pool
              if t.id not in ctx.targeted
-             for score, bias_note in [biased_score(t, src, available, gs, stage, src_ctx)]],
+             for score, bias_note in [biased_score(t, src, available, gs, view, stage, src_ctx)]],
             key=lambda x: x[1],
             reverse=True,
         )
@@ -123,7 +123,7 @@ def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy
     return coop_needed
 
 
-def _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+def _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts):
     for target in coop_needed:
         if target.id in ctx.targeted:
@@ -134,7 +134,7 @@ def _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy
                 trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
             continue
         fi = {} if finish_mode else ctx.friendly_inbound
-        selected = local_strike_group(target, gs, ctx.committed, retention_floor, retention_mult,
+        selected = local_strike_group(target, gs, view, ctx.committed, retention_floor, retention_mult,
                                       fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
                                       max_group_size=group_cap,
                                       source_contexts=source_contexts)

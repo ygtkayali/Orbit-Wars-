@@ -1,7 +1,5 @@
 from dataclasses import dataclass, field
 
-from ..analysis import inbound_enemy_ships, inbound_friendly_ships
-
 
 @dataclass
 class Intent:
@@ -28,31 +26,21 @@ class AssignmentContext:
     exec_committed:   dict = field(default_factory=dict)          # exec view: += actual send (= buffered)
 
     @classmethod
-    def fresh(cls, gs, target_pool, pending, committed=None, targeted=None):
+    def fresh(cls, gs, view, target_pool, pending, committed=None, targeted=None):
         """Build a context for a new assignment pass.
 
-        `pending` is the PendingFleets registry: ships we've launched in prior
-        turns that haven't arrived yet. Friendly inbound is the max of live
-        fleet count and pending count so we don't double-commit.
+        Reads inbound counts from `view` (the per-turn TacticalView snapshot).
+        Friendly inbound is max(view, pending) so we don't double-commit ships
+        already in flight from prior turns.
         """
         if committed is None:
             committed = {p.id: 0 for p in gs.my_planets}
         if targeted is None:
             targeted = set()
         target_ids = [t.id for t in target_pool]
-        friendly_inbound = {
-            tid: max(
-                inbound_friendly_ships(tid, gs.my_fleets, gs.planet_by_id,
-                                       gs.orbiting_planet_ids, gs.angular_velocity),
-                pending.get(tid),
-            )
-            for tid in target_ids
-        }
-        enemy_inbound = {
-            tid: inbound_enemy_ships(tid, gs.enemy_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
-            for tid in target_ids
-        }
+        friendly_inbound = {tid: max(view.inbound_friendly[tid], pending.get(tid))
+                            for tid in target_ids}
+        enemy_inbound = {tid: view.inbound_enemy[tid] for tid in target_ids}
         return cls(
             committed=committed,
             targeted=targeted,

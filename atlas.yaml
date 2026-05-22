@@ -21,11 +21,6 @@ managed_tags:
 - status-pending
 - status-settled
 - status-archived
-- strategy
-- analysis
-- geometry
-- state
-- execution
 managed_skills:
 - note-search
 - dw-clarify-intent

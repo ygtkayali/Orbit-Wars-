@@ -7,7 +7,7 @@ from ..sources import source_reserve
 from .capture import capture_need, race_adjusted_garrison
 
 
-def _local_group_sources(target, gs, committed, retention_floor, retention_mult,
+def _local_group_sources(target, gs, view, committed, retention_floor, retention_mult,
                          source_contexts=None):
     nearby = sorted(
         gs.my_planets,
@@ -26,7 +26,7 @@ def _local_group_sources(target, gs, committed, retention_floor, retention_mult,
         if crosses_sun(src.x, src.y, target.x, target.y):
             continue
         src_ctx = source_contexts.get(src.id) if source_contexts else None
-        reserve = source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
+        reserve = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
         available = src.ships - committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -35,11 +35,11 @@ def _local_group_sources(target, gs, committed, retention_floor, retention_mult,
     return candidates
 
 
-def local_strike_group(target, gs, committed, retention_floor, retention_mult,
+def local_strike_group(target, gs, view, committed, retention_floor, retention_mult,
                        friendly_inbound, enemy_inbound, planned_support, enemy_awareness,
                        max_group_size=LOCAL_STRIKE_GROUP_SIZE,
                        source_contexts=None):
-    candidates = _local_group_sources(target, gs, committed, retention_floor, retention_mult,
+    candidates = _local_group_sources(target, gs, view, committed, retention_floor, retention_mult,
                                       source_contexts)
     if len(candidates) < 2:
         return None

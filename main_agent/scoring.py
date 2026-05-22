@@ -1,12 +1,11 @@
 import math
 
-from .analysis import inbound_enemy_ships
 from .constants import *
 from .geometry import distance, intercept_travel_turns
 from .sources import SourceRole
 
 
-def score_target(target, src, available, gs, stage):
+def score_target(target, src, available, gs, view, stage):
     travel_turns  = intercept_travel_turns(available, src.x, src.y, target.id,
                                            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     useful_turns  = max(0, gs.turns_remaining - travel_turns)
@@ -15,7 +14,7 @@ def score_target(target, src, available, gs, stage):
     halflife      = HOLD_HALFLIFE_EARLY if stage == "early" else HOLD_HALFLIFE
     dist_discount = math.exp(-travel_turns / halflife)
     owner_factor  = 1.5 if target.owner != -1 else 1.0
-    enemy_pressure  = inbound_enemy_ships(target.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    enemy_pressure  = view.inbound_enemy[target.id]
     pressure_factor = 1.0 / (1.0 + 0.05 * enemy_pressure)
     recently_launched = (target.owner != -1 and any(
         distance(f.x, f.y, target.x, target.y) < COUNTER_ATTACK_RADIUS
@@ -69,10 +68,10 @@ def _role_target_score(raw_score, src_ctx, target, src):
     return raw_score + nudge, f" front raw={raw_score:.1f} +{nudge:.1f}"
 
 
-def biased_score(target, src, available, gs, stage, src_ctx):
+def biased_score(target, src, available, gs, view, stage, src_ctx):
     """Canonical target score: base score_target + role-aware bias.
 
     Returns (score, bias_note). Callers should sort by score descending.
     """
-    raw = score_target(target, src, available, gs, stage)
+    raw = score_target(target, src, available, gs, view, stage)
     return _role_target_score(raw, src_ctx, target, src)

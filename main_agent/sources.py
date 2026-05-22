@@ -52,11 +52,11 @@ def _security_at(x, y, gs):
     return ally_w / total if total > 1e-9 else 0.5
 
 
-def source_reserve(src, retention_floor, retention_mult, gs, src_ctx=None):
-    req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-    already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+def source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx=None):
+    req = view.required_garrison[src.id]
+    already = view.inbound_friendly[src.id]
     garrison_reserve = max(0.0, req - already)
-    enemy_in = inbound_enemy_ships(src.id, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+    enemy_in = view.inbound_enemy[src.id]
     garrison_reserve = max(garrison_reserve, max(0.0, enemy_in - already))
     if gs.turn < OPENING_SAFE_END:
         prod_factor = RETENTION_PROD_FACTOR_SAFE
@@ -72,21 +72,18 @@ def source_reserve(src, retention_floor, retention_mult, gs, src_ctx=None):
     return max(base, garrison_reserve)
 
 
-def _classify_source(src, gs, stage, posture, any_exposed_orbiting):
-    tl, _ = threat_info(src, gs.enemy_fleets, gs.planet_by_id,
-                        gs.orbiting_planet_ids, gs.angular_velocity)
-    already = inbound_friendly_ships(src.id, gs.my_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
+def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
+    tl, _ = view.threat[src.id]
+    already = view.inbound_friendly[src.id]
     net_threat = max(0.0, tl - already)
     is_orbiting = src.id in gs.orbiting_planet_ids
-    security = _security_at(src.x, src.y, gs)
+    security = view.security[src.id]
     is_exposed = is_orbiting and security < EXPOSED_SECURITY_THRESHOLD
     is_threatened = net_threat > 0
 
     is_critical = False
     if is_threatened:
-        req = _required_garrison(src, gs.enemy_fleets, gs.planet_by_id,
-                                 gs.orbiting_planet_ids, gs.angular_velocity)
+        req = view.required_garrison[src.id]
         is_critical = req > (src.ships + already)
 
     if is_threatened:
@@ -124,13 +121,13 @@ def _classify_source(src, gs, stage, posture, any_exposed_orbiting):
                          "default")
 
 
-def build_source_contexts(gs, stage, posture):
+def build_source_contexts(gs, view, stage, posture):
     any_exposed_orbiting = any(
         (p.id in gs.orbiting_planet_ids)
-        and _security_at(p.x, p.y, gs) < EXPOSED_SECURITY_THRESHOLD
+        and view.security[p.id] < EXPOSED_SECURITY_THRESHOLD
         for p in gs.my_planets
     )
     return {
-        p.id: _classify_source(p, gs, stage, posture, any_exposed_orbiting)
+        p.id: _classify_source(p, gs, view, stage, posture, any_exposed_orbiting)
         for p in gs.my_planets
     }

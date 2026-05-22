@@ -1,7 +1,5 @@
 import sys
 
-from .analysis import inbound_friendly_ships, threat_info
-
 
 DEBUG_TRACE = False
 
@@ -19,14 +17,12 @@ def _trace_sources(source_contexts, trace):
         )
 
 
-def _trace_threats(gs, trace):
+def _trace_threats(gs, view, trace):
     any_threat = False
     for planet in gs.my_planets:
-        tl, eta = threat_info(planet, gs.enemy_fleets, gs.planet_by_id,
-                              gs.orbiting_planet_ids, gs.angular_velocity)
+        tl, eta = view.threat[planet.id]
         if tl > 0:
-            already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id,
-                                             gs.orbiting_planet_ids, gs.angular_velocity)
+            already = view.inbound_friendly[planet.id]
             trace.append(
                 f"  [threat] #{planet.id}(prod={planet.production}):"
                 f" net={tl - already:.0f} eta={eta}"

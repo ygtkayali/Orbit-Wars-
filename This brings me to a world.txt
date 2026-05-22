@@ -81,15 +81,6 @@ Ground Rules
 
   This is riskier because previous ranking changes regressed. Keep it late and small.
 
-  Section 8: Capture Sizing / Buffers
-  13. Move static/orbital buffering into planning, one target type at a time.
-
-  - Failure concept: _buffered_capture_send.
-  - Responsibility: planned send size.
-  - Start with orbiting targets only, because moving-target under-send is a concrete mechanical issue.
-  - Do not yet change execution validation.
-  - Acceptance: fewer failed orbiting captures, no massive over-send behavior.
-
   14. Then test static high-production buffer.
 
   - Responsibility: non-orbiting high-production capture sizing.
@@ -148,3 +139,8 @@ Ground Rules
 
 -----
 Critical sources should get friendly inbound in that term. Depending on the threat level adjust the inbound quantity. Look more for the inbound because currently it doesn't work quite well. 
+
+
+ cannot be fixed by removing the executor check, even with tight-arrival-windows on neutrals. The current strike_group emits groups whose individual members were silently
+  culled by execution — culled-then-replanned was the effective tuning. Two failed attempts confirmed this. The proper fix requires redesigning local_strike_group to only emit members that
+  can each be productive on arrival, or rebuilding coop as a single multi-source operation

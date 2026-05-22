@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 
-from .analysis import inbound_friendly_ships, threat_info
 from .constants import *
 from .sources import source_reserve
 
@@ -31,22 +30,22 @@ def _ship_total(planets, fleets):
     return sum(p.ships for p in planets) + sum(f.ships for f in fleets)
 
 
-def _available_attack_ships(gs, retention_floor=RETENTION_LATE, retention_mult=1.0):
+def _available_attack_ships(gs, view, retention_floor=RETENTION_LATE, retention_mult=1.0):
     total = 0.0
     for planet in gs.my_planets:
-        reserve = source_reserve(planet, retention_floor, retention_mult, gs)
+        reserve = source_reserve(planet, retention_floor, retention_mult, gs, view)
         total += max(0.0, planet.ships - reserve)
     return total
 
 
-def advantage_metrics(gs):
+def advantage_metrics(gs, view):
     my_total = _ship_total(gs.my_planets, gs.my_fleets)
     enemy_total = _ship_total(gs.enemy_planets, gs.enemy_fleets)
     prod_share = _prod_share_vs_enemy(gs)
     ship_share = my_total / max(1, my_total + enemy_total)
     total_planets = len(gs.my_planets) + len(gs.enemy_planets)
     planet_share = len(gs.my_planets) / max(1, total_planets)
-    available_ratio = _available_attack_ships(gs) / max(1, enemy_total)
+    available_ratio = _available_attack_ships(gs, view) / max(1, enemy_total)
     available_score = min(1.0, available_ratio / 1.5)
     advantage = (
         0.40 * prod_share
@@ -68,8 +67,8 @@ def game_stage(gs):
     return "mid"
 
 
-def combat_posture(gs):
-    prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs)
+def combat_posture(gs, view):
+    prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs, view)
     winning = prod_share >= FINISH_PROD_SHARE and (
         ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
     )
@@ -82,11 +81,11 @@ def combat_posture(gs):
     return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)
 
 
-def defensive_pressure(gs):
+def defensive_pressure(gs, view):
     threatened = 0
     for planet in gs.my_planets:
-        tl, _ = threat_info(planet, gs.enemy_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+        tl, _ = view.threat[planet.id]
+        already = view.inbound_friendly[planet.id]
         if tl - already > 0:
             threatened += 1
 
