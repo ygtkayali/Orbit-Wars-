@@ -8,6 +8,9 @@ class Intent:
     num_ships:        int
     priority:         str          # "expand" | "attack" | "reinforce"
     group_id:         int = None   # set for coop members; shared across the group
+    min_capture:      int = 0      # planner's arrival-time threshold for solo;
+                                   # exec drops if send < this. Coop members keep 0
+                                   # and use legacy target.ships check instead.
 
 
 @dataclass

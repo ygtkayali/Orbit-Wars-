@@ -4,9 +4,12 @@ Run one Orbit Wars episode and open it in a browser as an interactive HTML repla
 1670393043
 Usage:
     python view_game.py
+    python view_game.py --players 4
     python view_game.py --seed 7
     python view_game.py --seed 7 --p0 main.py --p1 old_top_agent.py
+    python view_game.py --seed 7 --players 4 --p0 main.py --p1 orbit_1200.py --p2 example.py --p3 old_top_agent.py
     python view_game.py --seed 7 --out /tmp/my_game.html
+    python view_game.py --seed 7 --out /tmp/my_game.html --no-open
     python view_game.py --seed 7 --trace trace.txt          # P0 trace
     python view_game.py --seed 7 --trace trace.txt --trace-player 1
 """
@@ -22,52 +25,79 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "orbit-wars"))
 from kaggle_environments import make  # noqa: E402
 
 
+COLORS = [
+    "\033[94m",  # blue
+    "\033[91m",  # red
+    "\033[92m",  # green
+    "\033[95m",  # magenta
+]
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+
+def _player_label(idx, path):
+    color = COLORS[idx % len(COLORS)]
+    return f"{color}{BOLD}P{idx} {path}{RESET}"
+
+
+def _result(reward, label):
+    if reward is None:
+        return f"{label} ?"
+    if reward > 0:
+        return f"{BOLD}WIN{RESET}  {label}"
+    if reward < 0:
+        return f"LOSS {label}"
+    return f"DRAW {label}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Orbit Wars interactive HTML viewer")
     ap.add_argument("--seed", type=int, default=0, help="Episode seed (default: 0)")
+    ap.add_argument("--players", type=int, choices=[2, 4], default=2,
+                    help="Number of players to run (default: 2)")
     ap.add_argument("--p0", default="main.py", help="Agent for player 0 (default: main.py)")
-    ap.add_argument("--p1", default="old_top_agent.py", help="Agent for player 1 (default: old_top_agent.py)")
+    ap.add_argument("--p1", default=None, help="Agent for player 1")
+    ap.add_argument("--p2", default="example.py", help="Agent for player 2 in 4P (default: example.py)")
+    ap.add_argument("--p3", default="old_top_agent.py",
+                    help="Agent for player 3 in 4P (default: old_top_agent.py)")
     ap.add_argument("--out", default=None, help="HTML output path (default: temp file)")
+    ap.add_argument("--no-open", action="store_true",
+                    help="Write the HTML replay without opening a browser")
     ap.add_argument("--width",  type=int, default=900)
     ap.add_argument("--height", type=int, default=700)
     ap.add_argument("--trace", default=None, metavar="FILE",
                     help="Write agent stderr trace to FILE instead of losing it")
-    ap.add_argument("--trace-player", type=int, default=0, choices=[0, 1],
+    ap.add_argument("--trace-player", type=int, default=0, choices=[0, 1, 2, 3],
                     help="Which player's trace to capture (default: 0)")
     args = ap.parse_args()
+
+    if args.p1 is None:
+        args.p1 = "orbit_1200.py" if args.players == 4 else "old_top_agent.py"
+    if args.trace_player >= args.players:
+        ap.error("--trace-player must be lower than --players")
 
     if args.trace:
         os.environ["AGENT_V3_EXPLAIN"] = "1"
 
-    BLUE  = "\033[94m"
-    RED   = "\033[91m"
-    GREEN = "\033[92m"
-    BOLD  = "\033[1m"
-    RESET = "\033[0m"
+    agents = [args.p0, args.p1]
+    if args.players == 4:
+        agents.extend([args.p2, args.p3])
+    labels = [_player_label(idx, path) for idx, path in enumerate(agents)]
 
-    p0_label = f"{BLUE}{BOLD}P0 {args.p0}{RESET}"
-    p1_label = f"{RED}{BOLD}P1 {args.p1}{RESET}"
-
-    print(f"seed={args.seed}  {p0_label}  vs  {p1_label}")
+    print(f"seed={args.seed}  players={args.players}")
+    for label in labels:
+        print(f"  {label}")
     env = make("orbit_wars", configuration={"seed": args.seed}, debug=False)
-    env.run([args.p0, args.p1])
+    env.run(agents)
 
     rewards  = [s.reward  for s in env.steps[-1]]
     statuses = [s.status  for s in env.steps[-1]]
     turns    = len(env.steps) - 1
 
-    def _result(reward, label):
-        if reward is None:
-            return f"{label} ?"
-        if reward > 0:
-            return f"{GREEN}{BOLD}WIN{RESET}  {label}"
-        if reward < 0:
-            return f"LOSS {label}"
-        return f"DRAW {label}"
-
     print(f"done — {turns} turns")
-    print(f"  {_result(rewards[0], p0_label)}")
-    print(f"  {_result(rewards[1], p1_label)}")
+    for idx, label in enumerate(labels):
+        status = statuses[idx] if idx < len(statuses) else "?"
+        print(f"  {_result(rewards[idx], label)}  status={status}")
 
     if args.trace:
         player_idx = args.trace_player
@@ -93,7 +123,8 @@ def main() -> None:
         fh.write(html)
 
     print(f"replay → {out_path}")
-    webbrowser.open(f"file://{os.path.abspath(out_path)}")
+    if not args.no_open:
+        webbrowser.open(f"file://{os.path.abspath(out_path)}")
 
 
 if __name__ == "__main__":

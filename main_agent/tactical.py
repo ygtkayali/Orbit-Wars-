@@ -24,6 +24,7 @@ class TacticalView:
     threat:            dict   # planet_id -> (level, eta), my_planets only
     required_garrison: dict   # planet_id -> float, my_planets only
     security:          dict   # planet_id -> ally share in [0,1], my_planets only
+    target_security:   dict   # planet_id -> ally share in [0,1], ALL planets
 
     @classmethod
     def from_gamestate(cls, gs):
@@ -49,4 +50,6 @@ class TacticalView:
             for p in gs.my_planets
         }
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
-        return cls(inbound_friendly, inbound_enemy, threat, required_garrison, security)
+        target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
+        return cls(inbound_friendly, inbound_enemy, threat, required_garrison,
+                   security, target_security)

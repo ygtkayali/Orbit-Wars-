@@ -22,8 +22,11 @@ def score_target(target, src, available, gs, view, stage):
     ))
     counter_factor = COUNTER_ATTACK_FACTOR if recently_launched else 1.0
     garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
+    territorial = 1.0
+    if ENABLE_TERRITORIAL_SCORING and stage == "early":
+        territorial = (1.0 - TERRITORIAL_WEIGHT) + TERRITORIAL_WEIGHT * view.target_security[target.id]
     if stage == "early":
-        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * territorial
         score = gross / max(1, garrison_cost)
     else:
         gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
@@ -75,3 +78,25 @@ def biased_score(target, src, available, gs, view, stage, src_ctx):
     """
     raw = score_target(target, src, available, gs, view, stage)
     return _role_target_score(raw, src_ctx, target, src)
+
+
+def target_roi(target, src, available, gs, view, stage, planned_support):
+    """Per-ship expected return of capturing `target` from `src`.
+
+    Cheap proxy: uses (target.ships + prod*travel for enemies) - friendly_help
+    as the cost denominator (no convergence). Enemy targets double the numerator
+    to credit the production we deny them ("ship change").
+    Returns 0 when the play can't pay back (no useful turns left).
+    """
+    travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
+                                          gs.planet_by_id, gs.orbiting_planet_ids,
+                                          gs.angular_velocity)
+    useful_turns = max(0, gs.turns_remaining - travel_turns)
+    if useful_turns <= 0:
+        return 0.0
+    friendly_help = view.inbound_friendly[target.id] + planned_support.get(target.id, 0)
+    if target.owner == -1:
+        needed_proxy = max(1, target.ships + 1 - friendly_help)
+        return (target.production * useful_turns) / needed_proxy
+    needed_proxy = max(1, target.ships + target.production * travel_turns + 1 - friendly_help)
+    return (2 * target.production * useful_turns) / needed_proxy

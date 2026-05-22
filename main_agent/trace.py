@@ -1,7 +1,7 @@
 import sys
 
 
-DEBUG_TRACE = False
+DEBUG_TRACE = True
 
 
 def _trace_sources(source_contexts, trace):

@@ -1,9 +1,9 @@
 from ..buffering import buffered_send
 from ..geometry import aim_angle
 from ..posture import game_stage
-from ..scoring import biased_score
+from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
-from ..constants import TARGET_CHECK_LIMIT
+from ..constants import ENABLE_ROI_RERANK, TARGET_CHECK_LIMIT
 from .capture import capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
@@ -67,8 +67,17 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
             reverse=True,
         )
 
+        top = scored[:TARGET_CHECK_LIMIT]
+        if ENABLE_ROI_RERANK and stage in ("mid", "late"):
+            top = sorted(
+                top,
+                key=lambda x: target_roi(x[0], src, available, gs, view, stage,
+                                          ctx.planned_support),
+                reverse=True,
+            )
+
         fired = False
-        for target, score, bias_note in scored[:TARGET_CHECK_LIMIT]:
+        for target, score, bias_note in top:
             option = capture_option(target, src, available, fi, ctx.enemy_inbound,
                                     ctx.planned_support, enemy_awareness, gs)
             if option is None:
@@ -99,7 +108,8 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
             #    so it matches what the executor will actually have available.
             cap = src.ships - ctx.exec_committed.get(src.id, 0)
             send = buffered_send(needed, src, target.id, gs, stage, cap)
-            ctx.intents.append(Intent(src.id, target.id, send, priority))
+            ctx.intents.append(Intent(src.id, target.id, send, priority,
+                                      min_capture=int(needed)))
             ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
             ctx.exec_committed[src.id] = ctx.exec_committed.get(src.id, 0) + send
             ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed

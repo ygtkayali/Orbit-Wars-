@@ -60,3 +60,14 @@ ROLE_BIAS_EXPANDER_NEUTRAL_RADIUS = 65.0
 ROLE_BIAS_EXPANDER_NEUTRAL_MAX = 5.0
 ROLE_BIAS_EXPANDER_NEUTRAL_FRAC = 0.05
 ROLE_BIAS_EXPANDER_PROD_BONUS = 0.25
+# Territorial-security multiplier on early target score. When enabled, early
+# gross value is scaled by (1 - W) + W * security_at_target so scarce opening
+# ships prefer locally supportable positions. Mid/late scoring stays raw because
+# those phases need broader strategic context than this local score provides.
+ENABLE_TERRITORIAL_SCORING = False
+TERRITORIAL_WEIGHT = 0.1
+# ROI second-pass rerank: after scoring, reorder top TARGET_CHECK_LIMIT
+# candidates by per-ship return. Mid/late only. Neutral ROI = prod*useful_turns
+# / cost; enemy ROI doubles the numerator to account for the enemy losing that
+# production too ("ship change").
+ENABLE_ROI_RERANK = True

@@ -13,6 +13,7 @@ Usage:
     python test_agent.py --n 20
     python test_agent.py --n 50 --turns 350
     python test_agent.py --baseline snapshots/v2.py
+    python test_agent.py --players 4
     python test_agent.py --debug
 """
 
@@ -30,6 +31,7 @@ from kaggle_environments import make
 
 NEW_AGENT        = "main.py"
 DEFAULT_BASELINE = "old_top_agent.py"
+FOUR_PLAYER_AGENTS = ["main.py", "orbit_1200.py", "example.py", "old_top_agent.py"]
 DEFAULT_N        = 25
 SNAPSHOT_TURNS   = [15, 40, 100, 350]  # very early, opening end, early end, mid end
 STALL_THRESHOLD  = 499                 # games at or beyond this turn are stalls
@@ -116,6 +118,7 @@ def _reset_agent_state(module):
 def run_episode(agent_paths, seed, debug=False, turns=None):
     """Run one episode and return a metrics dict."""
     try:
+        num_players = len(agent_paths)
         modules = []
         agents = []
         for slot, path in enumerate(agent_paths):
@@ -139,23 +142,25 @@ def run_episode(agent_paths, seed, debug=False, turns=None):
         statuses = [s.status for s in final]
 
         p0_final = final[0]
-        ships    = [_ships(p0_final, i)      for i in range(2)]
-        planets  = [_planets(p0_final, i)    for i in range(2)]
-        prods    = [_production(p0_final, i) for i in range(2)]
+        ships    = [_ships(p0_final, i)      for i in range(num_players)]
+        planets  = [_planets(p0_final, i)    for i in range(num_players)]
+        prods    = [_production(p0_final, i) for i in range(num_players)]
 
         # Per-stage snapshots — clamp to game_len if game ended early
         snapshots = {}
         for t in SNAPSHOT_TURNS:
             snap = all_steps[min(t, game_len)][0]
             snapshots[t] = {
-                "ships":      [_ships(snap, i)      for i in range(2)],
-                "planets":    [_planets(snap, i)     for i in range(2)],
-                "production": [_production(snap, i)  for i in range(2)],
+                "ships":      [_ships(snap, i)      for i in range(num_players)],
+                "planets":    [_planets(snap, i)     for i in range(num_players)],
+                "production": [_production(snap, i)  for i in range(num_players)],
             }
 
         # Accumulated ship advantage from P0 perspective across all turns
         accumulated = sum(
-            _ships(all_steps[t][0], 0) - _ships(all_steps[t][0], 1)
+            _ships(all_steps[t][0], 0) - _avg([
+                _ships(all_steps[t][0], i) for i in range(1, num_players)
+            ])
             for t in range(len(all_steps))
         )
 
@@ -194,6 +199,30 @@ def _print_row(seed, side, data):
     print(f"  {label}  {p0}  {p1}  {sh}  t={data['game_len']}")
 
 
+def _print_4p_row(seed, slot_label, main_idx, agent_paths, data):
+    label = f"seed={seed:4d}  {slot_label:<8}"
+    if data.get("error"):
+        print(f"  {label}  ERROR: {data['error'].strip().splitlines()[-1][:70]}")
+        return
+    rewards = data["rewards"]
+    statuses = data["statuses"]
+    ships = data["ships"]
+    place = _placement_for_index(data, main_idx)
+    reward_bits = " ".join(
+        f"P{i}={_fmt_reward(rewards[i])}({statuses[i]:<6})"
+        for i in range(len(rewards))
+    )
+    ship_bits = " ".join(f"P{i}:{ships[i]:4d}" for i in range(len(ships)))
+    opponents = ", ".join(
+        f"P{i}={Path(path).name}" for i, path in enumerate(agent_paths)
+        if i != main_idx
+    )
+    print(
+        f"  {label}  place={place}  main_reward={_fmt_reward(rewards[main_idx])}  "
+        f"{reward_bits}  ships [{ship_bits}]  {opponents}  t={data['game_len']}"
+    )
+
+
 def _avg(lst):
     return int(sum(lst) / len(lst)) if lst else 0
 
@@ -208,6 +237,35 @@ def _median(lst):
 
 def _sfmt(v):
     return f"+{v}" if v >= 0 else str(v)
+
+
+def _rank_for_index(rewards, idx):
+    reward = rewards[idx]
+    if reward is None:
+        return len(rewards)
+    return 1 + sum(other is not None and other > reward for other in rewards)
+
+
+def _placement_for_index(data, idx):
+    keys = []
+    for player_idx, reward in enumerate(data["rewards"]):
+        keys.append((
+            reward if reward is not None else -10**9,
+            data["production"][player_idx],
+            data["planets"][player_idx],
+            data["ships"][player_idx],
+        ))
+    mine = keys[idx]
+    return 1 + sum(key > mine for key in keys)
+
+
+def _delta_vs_others(values, idx):
+    if values[idx] == -1:
+        return None
+    others = [value for i, value in enumerate(values) if i != idx and value != -1]
+    if not others:
+        return None
+    return values[idx] - _avg(others)
 
 
 # ── comparison suite ──────────────────────────────────────────────────────────
@@ -356,17 +414,152 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
           f"win%={win_pct:.1f}%  ({total} games vs {baseline})")
 
 
+def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=None):
+    errors = 0
+    wins = 0
+    place_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+    places = []
+    ship_deltas = []
+    planet_deltas = []
+    prod_deltas = []
+    game_lengths = []
+    slot_results = {
+        f"main=P{slot}": {"wins": 0, "games": 0, "places": [], "ships": []}
+        for slot in range(4)
+    }
+    snap_ships = {t: [] for t in SNAPSHOT_TURNS}
+    snap_pl = {t: [] for t in SNAPSHOT_TURNS}
+    snap_prod = {t: [] for t in SNAPSHOT_TURNS}
+
+    opponents = [path for path in agent_paths if path != NEW_AGENT]
+    jobs = []
+    for seed in seeds:
+        for main_idx in range(4):
+            agents = []
+            opp_iter = iter(opponents)
+            for slot in range(4):
+                agents.append(NEW_AGENT if slot == main_idx else next(opp_iter))
+            jobs.append((seed, f"main=P{main_idx}", agents, main_idx))
+
+    n_workers = workers or min(len(jobs), os.cpu_count() or 4)
+    turn_label = f", max {turns} turns" if turns is not None else ""
+    print(f"\n=== 4-player suite ({len(jobs)} games{turn_label}, {n_workers} workers) ===")
+    print("Agents:")
+    for path in agent_paths:
+        print(f"  - {path}")
+
+    with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        futures = [
+            executor.submit(run_episode, agents, seed, debug, turns)
+            for seed, slot_label, agents, main_idx in jobs
+        ]
+
+    for (seed, slot_label, agents, main_idx), future in zip(jobs, futures):
+        data = future.result()
+        _print_4p_row(seed, slot_label, main_idx, agents, data)
+
+        if data.get("error"):
+            errors += 1
+            continue
+
+        rewards = data["rewards"]
+        place = _placement_for_index(data, main_idx)
+        place_counts[place] = place_counts.get(place, 0) + 1
+        places.append(place)
+        if _rank_for_index(rewards, main_idx) == 1:
+            wins += 1
+
+        ships = data["ships"]
+        planets = data["planets"]
+        prods = data["production"]
+        gl = data["game_len"]
+        game_lengths.append(gl)
+
+        sd = _delta_vs_others(ships, main_idx)
+        pd = _delta_vs_others(planets, main_idx)
+        rd = _delta_vs_others(prods, main_idx)
+        if sd is not None:
+            ship_deltas.append(sd)
+        if pd is not None:
+            planet_deltas.append(pd)
+        if rd is not None:
+            prod_deltas.append(rd)
+
+        for t, snap in data["snapshots"].items():
+            sd_t = _delta_vs_others(snap["ships"], main_idx)
+            pd_t = _delta_vs_others(snap["planets"], main_idx)
+            rd_t = _delta_vs_others(snap["production"], main_idx)
+            if sd_t is not None:
+                snap_ships[t].append(sd_t)
+            if pd_t is not None:
+                snap_pl[t].append(pd_t)
+            if rd_t is not None:
+                snap_prod[t].append(rd_t)
+
+        sr = slot_results[slot_label]
+        sr["games"] += 1
+        sr["wins"] += 1 if _rank_for_index(rewards, main_idx) == 1 else 0
+        sr["places"].append(place)
+        if sd is not None:
+            sr["ships"].append(sd)
+
+    clean = len(places)
+    total = clean + errors
+    avg_place = sum(places) / clean if clean else 0.0
+    win_pct = 100.0 * wins / clean if clean else 0.0
+
+    print(f"\n  ── snapshot metrics (main.py vs average opponent, {total} games) ──")
+    print(f"  {'turn':>6}   {'ships Δ':>8}   {'planets Δ':>10}   {'prod Δ':>7}")
+    print(f"  {'------':>6}   {'--------':>8}   {'----------':>10}   {'-------':>7}")
+    for t in SNAPSHOT_TURNS:
+        print(f"  {t:>6}   {_sfmt(_avg(snap_ships[t])):>8}   "
+              f"{_sfmt(_avg(snap_pl[t])):>10}   {_sfmt(_avg(snap_prod[t])):>7}")
+    print(f"  {'final':>6}   {_sfmt(_avg(ship_deltas)):>8}   "
+          f"{_sfmt(_avg(planet_deltas)):>10}   {_sfmt(_avg(prod_deltas)):>7}")
+
+    print(f"\n  ── placement performance ──")
+    print(f"  avg place {avg_place:.2f}   reward-wins {wins}/{clean} ({win_pct:.1f}%)   errors {errors}")
+    print("  placement tie-break: reward, then production, planets, ships")
+    for place in sorted(place_counts):
+        print(f"  place {place}: {place_counts[place]:3d} games")
+
+    print(f"\n  ── slot performance ──")
+    for slot_label in sorted(slot_results):
+        sr = slot_results[slot_label]
+        avg_slot_place = sum(sr["places"]) / len(sr["places"]) if sr["places"] else 0.0
+        slot_win_pct = 100.0 * sr["wins"] / sr["games"] if sr["games"] else 0.0
+        s_avg = _sfmt(_avg(sr["ships"])) if sr["ships"] else "n/a"
+        print(
+            f"  {slot_label}: avg_place={avg_slot_place:.2f}  "
+            f"wins={sr['wins']}/{sr['games']} ({slot_win_pct:.0f}%)  "
+            f"avg ship_Δ {s_avg}"
+        )
+
+    print(f"\n  ── game length ──")
+    if game_lengths:
+        print(f"  avg {_avg(game_lengths)} turns   median {_median(game_lengths)} turns")
+
+
 # ── entry point ───────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description="Orbit Wars comparison test harness")
     parser.add_argument(
         "--n", type=int, default=DEFAULT_N,
-        help=f"Number of seeds; seeds are range(n), total games = n x 2 (default: {DEFAULT_N})",
+        help=f"Number of seeds; seeds are range(n) (default: {DEFAULT_N})",
+    )
+    parser.add_argument(
+        "--players", type=int, choices=(2, 4), default=2,
+        help="Run the 2-player baseline suite or 4-player battle royale suite (default: 2)",
     )
     parser.add_argument(
         "--baseline", default=DEFAULT_BASELINE,
-        help=f"Path to baseline agent file (default: {DEFAULT_BASELINE})",
+        help=f"2-player baseline agent file (default: {DEFAULT_BASELINE})",
+    )
+    parser.add_argument(
+        "--four-agents", nargs=4, default=FOUR_PLAYER_AGENTS,
+        metavar=("MAIN", "OPP1", "OPP2", "OPP3"),
+        help="4-player agents; MAIN is rotated through all slots",
     )
     parser.add_argument(
         "--debug", action="store_true",
@@ -382,16 +575,30 @@ def main():
     )
     args = parser.parse_args()
 
+    seeds = list(range(args.n))
+
+    if args.players == 4:
+        missing = [path for path in args.four_agents if not os.path.exists(path)]
+        if missing:
+            print(f"4-player agent file(s) not found: {', '.join(missing)}")
+            return
+        if args.four_agents[0] != NEW_AGENT:
+            print(f"4-player MAIN must be {NEW_AGENT}; got {args.four_agents[0]}")
+            return
+        print(f"New agent : {NEW_AGENT}")
+        print(f"Opponents : {', '.join(args.four_agents[1:])}")
+        print(f"Seeds     : range({args.n})  ->  {len(seeds) * 4} total games")
+        suite_compare_four_player(args.four_agents, seeds, args.debug, args.workers, args.turns)
+        return
+
     if not os.path.exists(args.baseline):
         print(f"Baseline agent not found: {args.baseline}")
         print("Create it with:  cp main.py old_top_agent.py")
         return
 
-    seeds = list(range(args.n))
     print(f"New agent : {NEW_AGENT}")
     print(f"Baseline  : {args.baseline}")
     print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
-
     suite_compare(args.baseline, seeds, args.debug, args.workers, args.turns)
 
 

@@ -34,14 +34,28 @@ def intents_to_moves(intents, gs, pending, trace=None):
             continue
         if intent.priority in ("expand", "attack"):
             target_planet = gs.planet_by_id.get(intent.target_planet_id)
-            if target_planet is not None and send <= target_planet.ships:
-                if trace is not None:
-                    trace.append(
-                        f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
-                        f" DROPPED insufficient send"
-                        f" (send={send}, target_ships={target_planet.ships})"
-                    )
-                continue
+            if target_planet is not None:
+                if intent.group_id is None:
+                    # Solo: trust planner's arrival-time threshold instead of
+                    # the current target.ships, which ignores en-route decay.
+                    if intent.min_capture > 0 and send < intent.min_capture:
+                        if trace is not None:
+                            trace.append(
+                                f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                                f" DROPPED below planner threshold"
+                                f" (send={send}, min_capture={intent.min_capture})"
+                            )
+                        continue
+                else:
+                    # Coop: keep legacy per-wave check; A3 showed removing it regresses.
+                    if send <= target_planet.ships:
+                        if trace is not None:
+                            trace.append(
+                                f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                                f" DROPPED insufficient send (coop)"
+                                f" (send={send}, target_ships={target_planet.ships})"
+                            )
+                        continue
         moves.append([intent.from_planet_id, angle, send])
         already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
         pending.record(intent.target_planet_id, send)

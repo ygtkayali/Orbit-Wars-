@@ -10,11 +10,21 @@ from pathlib import Path
 MODULE_ORDER = [
     "constants",
     "geometry",
-    "state",
     "analysis",
-    "ledger",
+    "state",
     "trace",
-    "strategy",
+    "sources",
+    "posture",
+    "scoring",
+    "tactical",
+    "buffering",
+    "pending",
+    "planning.__init__",
+    "planning.types",
+    "planning.capture",
+    "planning.strike_group",
+    "planning.assignments",
+    "planning.stages",
     "execution",
     "agent",
     "__init__",
@@ -32,12 +42,18 @@ _MAIN_AGENT_SOURCES = {sources}
 
 def _load_main_agent_module(_name):
     _full_name = "main_agent." + _name
+    if _name.endswith(".__init__"):
+        _full_name = "main_agent." + _name[: -len(".__init__")]
     _module = _submission_types.ModuleType(_full_name)
     _module.__file__ = "<submission.py:" + _full_name + ">"
-    _module.__package__ = "main_agent"
+    _module.__package__ = _full_name if _name.endswith(".__init__") else _full_name.rpartition(".")[0]
+    if _name.endswith(".__init__"):
+        _module.__path__ = []
     _submission_sys.modules[_full_name] = _module
     exec(compile(_MAIN_AGENT_SOURCES[_name], _module.__file__, "exec"), _module.__dict__)
-    setattr(_submission_sys.modules["main_agent"], _name, _module)
+    _parent_name, _, _attr = _full_name.rpartition(".")
+    if _parent_name:
+        setattr(_submission_sys.modules[_parent_name], _attr, _module)
     return _module
 
 
@@ -51,7 +67,10 @@ if "main_agent" not in _submission_sys.modules:
 for _module_name in {module_order!r}:
     if _module_name == "__init__":
         continue
-    if "main_agent." + _module_name not in _submission_sys.modules:
+    _full_module_name = "main_agent." + _module_name
+    if _module_name.endswith(".__init__"):
+        _full_module_name = "main_agent." + _module_name[: -len(".__init__")]
+    if _full_module_name not in _submission_sys.modules:
         _load_main_agent_module(_module_name)
 
 if "__init__" in _MAIN_AGENT_SOURCES:
@@ -60,7 +79,7 @@ if "__init__" in _MAIN_AGENT_SOURCES:
         _submission_sys.modules["main_agent"].__dict__,
     )
 
-del _load_main_agent_module, _module_name, _submission_types
+del _load_main_agent_module, _module_name, _full_module_name, _submission_types
 # ---- end bundled main_agent package bootstrap ----
 '''
 
@@ -69,7 +88,9 @@ def _read_sources(project_root: Path) -> dict[str, str]:
     package_dir = project_root / "main_agent"
     sources = {}
     for module_name in MODULE_ORDER:
-        path = package_dir / f"{module_name}.py"
+        path = package_dir / Path(*module_name.split(".")).with_suffix(".py")
+        if module_name.endswith(".__init__"):
+            path = package_dir / Path(*module_name.split(".")[:-1]) / "__init__.py"
         if not path.exists():
             raise FileNotFoundError(f"Missing required module: {path}")
         sources[module_name] = path.read_text(encoding="utf-8")
