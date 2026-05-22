@@ -10,7 +10,7 @@ from .assignments import source_first_assignments
 from .types import Intent
 
 
-def plan_assignments(gs, trace=None):
+def plan_assignments(gs, pending, trace=None):
     posture = combat_posture(gs)
     stage   = game_stage(gs)
     source_contexts = build_source_contexts(gs, stage, posture)
@@ -25,16 +25,16 @@ def plan_assignments(gs, trace=None):
         )
         _trace_threats(gs, trace)
         _trace_sources(source_contexts, trace)
-    if stage == "early": return _assignments_early(gs, trace, source_contexts)
-    if stage == "mid":   return _assignments_mid(gs, posture, trace, source_contexts)
-    return _assignments_late(gs, posture, trace, source_contexts)
+    if stage == "early": return _assignments_early(gs, pending, trace, source_contexts)
+    if stage == "mid":   return _assignments_mid(gs, pending, posture, trace, source_contexts)
+    return _assignments_late(gs, pending, posture, trace, source_contexts)
 
 
-def _assignments_early(gs, trace=None, source_contexts=None):
+def _assignments_early(gs, pending, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
     return source_first_assignments(gs, targets, RETENTION_EARLY, 1.0, "expand", 0.25,
-                                    committed, trace=trace, source_contexts=source_contexts)
+                                    pending, committed, trace=trace, source_contexts=source_contexts)
 
 
 def _defense_pass(gs, retention_floor, retention_mult, committed, trace=None,
@@ -83,7 +83,7 @@ def _defense_pass(gs, retention_floor, retention_mult, committed, trace=None,
     return intents
 
 
-def _assignments_mid(gs, posture, trace=None, source_contexts=None):
+def _assignments_mid(gs, pending, posture, trace=None, source_contexts=None):
     retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
@@ -92,12 +92,12 @@ def _assignments_mid(gs, posture, trace=None, source_contexts=None):
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, targets, RETENTION_MID, retention_mult,
-                                            "attack", 0.5, committed, targeted, posture,
+                                            "attack", 0.5, pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
     return intents
 
 
-def _assignments_late(gs, posture, trace=None, source_contexts=None):
+def _assignments_late(gs, pending, posture, trace=None, source_contexts=None):
     retention_mult = posture.retention_mult
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
@@ -106,7 +106,7 @@ def _assignments_late(gs, posture, trace=None, source_contexts=None):
 
     retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
     intents.extend(source_first_assignments(gs, gs.enemy_planets, retention_floor, retention_mult,
-                                            "attack", 1.0, committed, targeted, posture,
+                                            "attack", 1.0, pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
 
     return intents

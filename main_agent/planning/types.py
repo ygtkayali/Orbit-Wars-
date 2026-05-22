@@ -1,7 +1,6 @@
 from dataclasses import dataclass, field
 
 from ..analysis import inbound_enemy_ships, inbound_friendly_ships
-from ..ledger import _target_ledger
 
 
 @dataclass
@@ -29,11 +28,12 @@ class AssignmentContext:
     exec_committed:   dict = field(default_factory=dict)          # exec view: += actual send (= buffered)
 
     @classmethod
-    def fresh(cls, gs, target_pool, committed=None, targeted=None):
+    def fresh(cls, gs, target_pool, pending, committed=None, targeted=None):
         """Build a context for a new assignment pass.
 
-        Mirrors the original strategy.py:556-568 verbatim — including the
-        _target_ledger max() with inbound_friendly_ships.
+        `pending` is the PendingFleets registry: ships we've launched in prior
+        turns that haven't arrived yet. Friendly inbound is the max of live
+        fleet count and pending count so we don't double-commit.
         """
         if committed is None:
             committed = {p.id: 0 for p in gs.my_planets}
@@ -44,7 +44,7 @@ class AssignmentContext:
             tid: max(
                 inbound_friendly_ships(tid, gs.my_fleets, gs.planet_by_id,
                                        gs.orbiting_planet_ids, gs.angular_velocity),
-                _target_ledger.get(tid, 0),  # TODO(refactor-phase-2): make explicit
+                pending.get(tid),
             )
             for tid in target_ids
         }

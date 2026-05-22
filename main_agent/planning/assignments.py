@@ -10,9 +10,9 @@ from .types import AssignmentContext, Intent
 
 
 def source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
-                              enemy_awareness, committed=None, targeted=None, posture=None,
-                              trace=None, source_contexts=None):
-    ctx = AssignmentContext.fresh(gs, target_pool, committed, targeted)
+                              enemy_awareness, pending, committed=None, targeted=None,
+                              posture=None, trace=None, source_contexts=None):
+    ctx = AssignmentContext.fresh(gs, target_pool, pending, committed, targeted)
     stage       = game_stage(gs)
     finish_mode = posture is not None and posture.mode in ("finish", "press")
 
