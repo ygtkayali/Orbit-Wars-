@@ -103,7 +103,25 @@ def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, an
     )
 
 
+def inbound_owner_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    return [
+        (eta, fleet.owner, ships)
+        for fleet, eta, ships in _inbound_fleet_waves(
+            planet_id, fleets, planet_by_id, orbiting_planet_ids, angular_velocity
+        )
+    ]
+
+
 def _inbound_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    return [
+        (eta, ships)
+        for _, eta, ships in _inbound_fleet_waves(
+            planet_id, fleets, planet_by_id, orbiting_planet_ids, angular_velocity
+        )
+    ]
+
+
+def _inbound_fleet_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
     target = planet_by_id.get(planet_id)
     if target is None:
         return []
@@ -147,7 +165,7 @@ def _inbound_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, an
             dist = math.hypot(to_tx, to_ty)
             if dist / fleet_speed(fleet.ships) > MAX_INBOUND_ETA:
                 continue
-            waves.append((math.ceil(dist / fleet_speed(fleet.ships)), fleet.ships))
+            waves.append((fleet, math.ceil(dist / fleet_speed(fleet.ships)), fleet.ships))
     return waves
 
 

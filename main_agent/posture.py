@@ -67,8 +67,43 @@ def game_stage(gs):
     return "mid"
 
 
+def _battle_royale_posture(gs, view, prod_share, ship_share, available_ratio, advantage):
+    if not getattr(gs, "is_four_player", False):
+        return None
+    if gs.turn < BR_POSTURE_MIN_TURN:
+        return None
+    weakest = getattr(gs, "weakest_enemy", None)
+    weakest_strength = getattr(gs, "weakest_enemy_strength", 0)
+    if weakest is None or weakest_strength <= 0:
+        return None
+    if defensive_pressure(gs, view):
+        return None
+
+    my_total = getattr(gs, "my_total", 0)
+    if my_total >= weakest_strength * BR_FINISH_WEAKEST_RATIO:
+        return Posture("finish", 0.55, True,
+                       prod_share, ship_share, available_ratio, advantage)
+
+    weakest_prod = getattr(gs, "owner_production", {}).get(weakest, 0)
+    my_prod = getattr(gs, "my_prod", 0)
+    if (
+        my_total >= weakest_strength * BR_PRESS_WEAKEST_RATIO
+        and my_prod >= weakest_prod
+    ):
+        return Posture("press", 0.8, False,
+                       prod_share, ship_share, available_ratio, advantage)
+
+    return None
+
+
 def combat_posture(gs, view):
     prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs, view)
+    battle_royale = _battle_royale_posture(
+        gs, view, prod_share, ship_share, available_ratio, advantage
+    )
+    if battle_royale is not None:
+        return battle_royale
+
     winning = prod_share >= FINISH_PROD_SHARE and (
         ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
     )

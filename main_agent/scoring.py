@@ -34,6 +34,70 @@ def score_target(target, src, available, gs, view, stage):
     return score
 
 
+def _weakest_enemy_score(raw_score, target, gs):
+    if raw_score <= 0:
+        return raw_score, ""
+    if not getattr(gs, "is_four_player", False):
+        return raw_score, ""
+    if target.owner == -1 or target.owner == gs.player:
+        return raw_score, ""
+    if target.owner != getattr(gs, "weakest_enemy", None):
+        return raw_score, ""
+    boosted = raw_score * WEAKEST_ENEMY_SCORE_MULT_4P
+    return boosted, f" weak_enemy x{WEAKEST_ENEMY_SCORE_MULT_4P:.2f}"
+
+
+def _enemy_battle_score(raw_score, target, gs, view):
+    if raw_score <= 0:
+        return raw_score, ""
+    if not getattr(gs, "is_four_player", False):
+        return raw_score, ""
+    opportunity = getattr(view, "enemy_battles", {}).get(target.id)
+    if opportunity is None:
+        return raw_score, ""
+    boosted = raw_score * BR_ENEMY_BATTLE_SCORE_MULT
+    return (
+        boosted,
+        f" enemy_battle eta={opportunity.battle_eta} post={opportunity.projected_ships}"
+        f" x{BR_ENEMY_BATTLE_SCORE_MULT:.2f}",
+    )
+
+
+def _opening_rotating_neutral_score(raw_score, target, src, available, gs, view, stage):
+    if raw_score <= 0:
+        return raw_score, ""
+    if stage != "early" or gs.turn >= BR_OPENING_NEUTRAL_TURN_LIMIT:
+        return raw_score, ""
+    if not getattr(gs, "is_four_player", False):
+        return raw_score, ""
+    if target.owner != -1 or target.id not in gs.orbiting_planet_ids:
+        return raw_score, ""
+
+    travel_turns = intercept_travel_turns(
+        available, src.x, src.y, target.id,
+        gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity
+    )
+    send_proxy = target.ships + 1
+    risk_flags = 0
+    if travel_turns >= BR_ROTATING_NEUTRAL_LONG_TRAVEL:
+        risk_flags += 1
+    if send_proxy > available * BR_ROTATING_NEUTRAL_SEND_FRAC:
+        risk_flags += 1
+    if view.target_security[target.id] < BR_ROTATING_NEUTRAL_SECURITY:
+        risk_flags += 1
+    if view.inbound_enemy[target.id] > 0:
+        risk_flags += 1
+
+    if risk_flags < 2:
+        return raw_score, ""
+
+    penalized = raw_score * BR_ROTATING_NEUTRAL_SCORE_MULT
+    return (
+        penalized,
+        f" rotating_neutral risk={risk_flags} x{BR_ROTATING_NEUTRAL_SCORE_MULT:.2f}",
+    )
+
+
 def _role_target_score(raw_score, src_ctx, target, src):
     if raw_score <= 0 or src_ctx is None:
         return raw_score, ""
@@ -77,7 +141,13 @@ def biased_score(target, src, available, gs, view, stage, src_ctx):
     Returns (score, bias_note). Callers should sort by score descending.
     """
     raw = score_target(target, src, available, gs, view, stage)
-    return _role_target_score(raw, src_ctx, target, src)
+    boosted, neutral_note = _opening_rotating_neutral_score(
+        raw, target, src, available, gs, view, stage
+    )
+    boosted, weak_note = _weakest_enemy_score(boosted, target, gs)
+    boosted, battle_note = _enemy_battle_score(boosted, target, gs, view)
+    score, role_note = _role_target_score(boosted, src_ctx, target, src)
+    return score, neutral_note + weak_note + battle_note + role_note
 
 
 def target_roi(target, src, available, gs, view, stage, planned_support):

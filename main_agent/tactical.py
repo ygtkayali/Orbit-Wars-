@@ -12,9 +12,21 @@ from .analysis import (
     _required_garrison,
     inbound_enemy_ships,
     inbound_friendly_ships,
+    inbound_owner_waves,
     threat_info,
 )
+from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS
 from .sources import _security_at
+
+
+@dataclass(frozen=True)
+class EnemyBattleOpportunity:
+    target_id: int
+    battle_eta: int
+    attacker_owner: int
+    defender_owner: int
+    projected_owner: int
+    projected_ships: int
 
 
 @dataclass
@@ -25,6 +37,7 @@ class TacticalView:
     required_garrison: dict   # planet_id -> float, my_planets only
     security:          dict   # planet_id -> ally share in [0,1], my_planets only
     target_security:   dict   # planet_id -> ally share in [0,1], ALL planets
+    enemy_battles:     dict   # planet_id -> EnemyBattleOpportunity
 
     @classmethod
     def from_gamestate(cls, gs):
@@ -51,5 +64,51 @@ class TacticalView:
         }
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
         target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
+        enemy_battles = _enemy_battle_opportunities(gs)
         return cls(inbound_friendly, inbound_enemy, threat, required_garrison,
-                   security, target_security)
+                   security, target_security, enemy_battles)
+
+
+def _enemy_battle_opportunities(gs):
+    if not getattr(gs, "is_four_player", False):
+        return {}
+
+    opportunities = {}
+    for target in gs.enemy_planets:
+        waves = inbound_owner_waves(
+            target.id, gs.enemy_fleets, gs.planet_by_id,
+            gs.orbiting_planet_ids, gs.angular_velocity
+        )
+        candidates = []
+        for eta, owner, ships in waves:
+            if eta > BR_ENEMY_BATTLE_MAX_ETA:
+                continue
+            if owner == gs.player or owner == target.owner:
+                continue
+
+            garrison = int(target.ships + target.production * eta)
+            if ships > garrison:
+                projected_owner = owner
+                projected_ships = int(ships - garrison)
+            else:
+                projected_owner = target.owner
+                projected_ships = int(garrison - ships)
+            if projected_ships > BR_ENEMY_BATTLE_WEAK_SHIPS:
+                continue
+
+            candidates.append(EnemyBattleOpportunity(
+                target_id=target.id,
+                battle_eta=int(eta),
+                attacker_owner=int(owner),
+                defender_owner=int(target.owner),
+                projected_owner=int(projected_owner),
+                projected_ships=projected_ships,
+            ))
+
+        if candidates:
+            opportunities[target.id] = min(
+                candidates,
+                key=lambda opp: (opp.projected_ships, opp.battle_eta),
+            )
+
+    return opportunities
