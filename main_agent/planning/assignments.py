@@ -1,0 +1,147 @@
+from ..geometry import aim_angle
+from ..posture import game_stage
+from ..scoring import biased_score
+from ..sources import source_reserve
+from ..constants import TARGET_CHECK_LIMIT
+from .capture import capture_option
+from .strike_group import local_strike_group, use_local_strike_group
+from .types import AssignmentContext, Intent
+
+
+def source_first_assignments(gs, target_pool, retention_floor, retention_mult, priority,
+                              enemy_awareness, committed=None, targeted=None, posture=None,
+                              trace=None, source_contexts=None):
+    ctx = AssignmentContext.fresh(gs, target_pool, committed, targeted)
+    stage       = game_stage(gs)
+    finish_mode = posture is not None and posture.mode in ("finish", "press")
+
+    if trace is not None:
+        trace.append(
+            f"[{priority}] pool={len(target_pool)}"
+            f" ({sum(1 for t in target_pool if t.owner == -1)} neutral,"
+            f" {sum(1 for t in target_pool if t.owner != -1)} enemy)"
+            f" retention_floor={retention_floor} retention_mult={retention_mult:.2f}"
+            f" enemy_awareness={enemy_awareness}"
+        )
+
+    coop_needed = _solo_pass(gs, target_pool, retention_floor, retention_mult, priority,
+                             enemy_awareness, ctx, stage, finish_mode, trace, source_contexts)
+    _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+               ctx, stage, finish_mode, posture, trace, source_contexts)
+    return ctx.intents
+
+
+def _solo_pass(gs, target_pool, retention_floor, retention_mult, priority, enemy_awareness,
+               ctx, stage, finish_mode, trace, source_contexts):
+    coop_needed = []
+    seen_coop = set()
+
+    sources = sorted(gs.my_planets,
+                     key=lambda p: p.ships - ctx.committed.get(p.id, 0),
+                     reverse=True)
+
+    for src in sources:
+        src_ctx = source_contexts.get(src.id) if source_contexts else None
+        if src_ctx is not None and src_ctx.allowed_priorities and priority not in src_ctx.allowed_priorities:
+            if trace is not None:
+                trace.append(f"  [#{src.id}]: skip {priority} (role={src_ctx.role} allowed={','.join(src_ctx.allowed_priorities)})")
+            continue
+        if src_ctx is not None and not src_ctx.allowed_priorities:
+            if trace is not None:
+                trace.append(f"  [#{src.id}]: skip {priority} (CRITICAL, no outgoing)")
+            continue
+        reserve   = source_reserve(src, retention_floor, retention_mult, gs, src_ctx)
+        available = src.ships - ctx.committed.get(src.id, 0) - reserve
+        if available <= 0:
+            continue
+
+        fi = {} if finish_mode else ctx.friendly_inbound
+
+        scored = sorted(
+            [(t, score, bias_note)
+             for t in target_pool
+             if t.id not in ctx.targeted
+             for score, bias_note in [biased_score(t, src, available, gs, stage, src_ctx)]],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+
+        fired = False
+        for target, score, bias_note in scored[:TARGET_CHECK_LIMIT]:
+            option = capture_option(target, src, available, fi, ctx.enemy_inbound,
+                                    ctx.planned_support, enemy_awareness, gs)
+            if option is None:
+                if target.id not in ctx.targeted and target.id not in seen_coop:
+                    coop_needed.append(target)
+                    seen_coop.add(target.id)
+                if trace is not None:
+                    trace.append(
+                        f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
+                        f" (avail={available:.0f}, score={score:.1f},"
+                        f" target_ships={target.ships}, target_prod={target.production}"
+                        f"{bias_note})"
+                    )
+                continue
+            needed, _ = option
+            if aim_angle(src.x, src.y, src.radius, target.id,
+                         gs.planet_by_id, gs.orbiting_planet_ids,
+                         gs.angular_velocity, needed) is None:
+                if trace is not None:
+                    trace.append(
+                        f"  [#{src.id}->{target.id}]: aim_angle failed"
+                        f" (needed={needed}, score={score:.1f}{bias_note})"
+                    )
+                continue
+            ctx.intents.append(Intent(src.id, target.id, needed, priority))
+            ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
+            ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed
+            ctx.targeted.add(target.id)
+            if trace is not None:
+                trace.append(
+                    f"  [#{src.id}->{target.id}]: FIRE {needed}"
+                    f" (avail={available:.0f}, score={score:.1f},"
+                    f" target_ships={target.ships}, target_prod={target.production}"
+                    f"{bias_note})"
+                )
+            fired = True
+            break
+        if trace is not None and not fired and scored:
+            tried = ",".join(f"#{t.id}({s:.1f}{b})" for t, s, b in scored[:TARGET_CHECK_LIMIT])
+            trace.append(
+                f"  [#{src.id}]: no fire"
+                f" (avail={available:.0f}, reserve={reserve:.0f}, tried {tried})"
+            )
+
+    return coop_needed
+
+
+def _coop_pass(gs, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+               ctx, stage, finish_mode, posture, trace, source_contexts):
+    for target in coop_needed:
+        if target.id in ctx.targeted:
+            continue
+        group_cap = use_local_strike_group(target, gs, stage, posture)
+        if group_cap <= 0:
+            if trace is not None:
+                trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
+            continue
+        fi = {} if finish_mode else ctx.friendly_inbound
+        selected = local_strike_group(target, gs, ctx.committed, retention_floor, retention_mult,
+                                      fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
+                                      max_group_size=group_cap,
+                                      source_contexts=source_contexts)
+        if selected is None:
+            if trace is not None:
+                trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
+            continue
+        for src, ships in selected:
+            ctx.intents.append(Intent(src.id, target.id, ships, priority))
+            ctx.committed[src.id] = ctx.committed.get(src.id, 0) + ships
+        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(ships for _, ships in selected)
+        ctx.targeted.add(target.id)
+        if trace is not None:
+            trace.append(
+                f"  [coop #{target.id}]: FIRE group"
+                f" {[(src.id, ships) for src, ships in selected]}"
+                f" total={sum(ships for _, ships in selected)}"
+            )

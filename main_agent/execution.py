@@ -1,9 +1,7 @@
-import math
-
-from .constants import *
+from .buffering import buffered_orbital_send, buffered_static_send
 from .geometry import aim_angle
 from .ledger import _target_ledger
-from .strategy import _orbital_buffer_mult, game_stage
+from .posture import game_stage
 
 
 def intents_to_moves(intents, gs, trace=None):
@@ -19,27 +17,15 @@ def intents_to_moves(intents, gs, trace=None):
                 )
             continue
         available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
-        send_count = intent.num_ships
+
         if intent.target_planet_id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0:
-            mult = _orbital_buffer_mult(stage, gs.angular_velocity)
-            buffered = min(available, math.ceil(intent.num_ships * mult))
-            angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
-                              gs.planet_by_id, gs.orbiting_planet_ids,
-                              gs.angular_velocity, buffered)
-            if angle is not None:
-                send_count = buffered
-            else:
-                angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
-                                  gs.planet_by_id, gs.orbiting_planet_ids,
-                                  gs.angular_velocity, intent.num_ships)
+            send_count, angle = buffered_orbital_send(intent, available, gs, stage)
         else:
-            if stage == "early":
-                tp = gs.planet_by_id.get(intent.target_planet_id)
-                if tp is not None and tp.production >= STATIC_BUFFER_PROD_THRESHOLD:
-                    send_count = min(available, math.ceil(intent.num_ships * STATIC_BUFFER_MULT_EARLY))
+            send_count = buffered_static_send(intent, available, gs, stage)
             angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
                               gs.planet_by_id, gs.orbiting_planet_ids,
                               gs.angular_velocity, send_count)
+
         if angle is None:
             if trace is not None:
                 trace.append(

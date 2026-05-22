@@ -1,8 +1,8 @@
 from . import trace as trace_module
 from .execution import intents_to_moves
 from .ledger import _refresh_target_ledger
+from .planning.stages import plan_assignments
 from .state import GameState
-from .strategy import plan_assignments
 
 
 def agent(obs):
