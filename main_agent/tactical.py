@@ -36,8 +36,9 @@ class TacticalView:
     inbound_enemy:     dict   # planet_id -> ships count
     threat:            dict   # planet_id -> (level, eta), my_planets only
     required_garrison: dict   # planet_id -> float, my_planets only
-    future_gap:        dict   # planet_id -> (gap, eta), my_planets only — friendly-aware horizon projection
-    security:          dict   # planet_id -> ally share in [0,1], my_planets only
+    future_gap:               dict   # planet_id -> (gap, eta), my_planets only — friendly-aware horizon projection
+    future_required_garrison: dict   # planet_id -> float, my_planets only — friendly-aware parallel to required_garrison
+    security:                 dict   # planet_id -> ally share in [0,1], my_planets only
     target_security:   dict   # planet_id -> ally share in [0,1], ALL planets
     enemy_battles:     dict   # planet_id -> EnemyBattleOpportunity
 
@@ -71,11 +72,15 @@ class TacticalView:
             )
             for p in gs.my_planets
         }
+        future_required_garrison = {
+            p.id: (p.ships + future_gap[p.id][0] if future_gap[p.id][0] > 0 else 0.0)
+            for p in gs.my_planets
+        }
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
         target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
         enemy_battles = _enemy_battle_opportunities(gs)
         return cls(inbound_friendly, inbound_enemy, threat, required_garrison,
-                   future_gap, security, target_security, enemy_battles)
+                   future_gap, future_required_garrison, security, target_security, enemy_battles)
 
 
 def _enemy_battle_opportunities(gs):
