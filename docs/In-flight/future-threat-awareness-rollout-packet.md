@@ -1,6 +1,7 @@
 ---
 title: Future Threat Awareness Rollout
-status: needs_clarification
+status: paused
+pause_note: Phase 4 reverted 2026-05-23 — ~10% win-rate drop on 50-game harness. Trace inspection showed offense paralyzed by coop infrastructure (~0.56 launches/turn, 203 coop failures). Phase 4 benchmark is contaminated until coop is fixed. Phases 0-3 retained. Resume Phase 4 evaluation after coop reliability work.
 type: clarified-context-handoff
 origin: user prompt 2026-05-23 — extend `_future_threat_gap` concept across threat-consuming surfaces in main_agent/
 scope: main_agent/ only (live agent surfaces)

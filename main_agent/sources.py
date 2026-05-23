@@ -83,7 +83,7 @@ def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
 
     is_critical = False
     if is_threatened:
-        req = view.required_garrison[src.id]
+        req = view.future_required_garrison[src.id]
         is_critical = req > (src.ships + already)
 
     if is_threatened:
