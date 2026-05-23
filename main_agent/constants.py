@@ -41,6 +41,9 @@ ORBITAL_BUFFER_AV_REF     = 0.025  # reference angular velocity for scaling (rad
 # Local cooperative capture groups.
 LOCAL_STRIKE_GROUP_SIZE = 5
 LOCAL_STRIKE_CANDIDATES = 7
+COOP_MIN_PRODUCTION = 4
+COOP_MAX_ETA = 15
+COOP_MIN_MEMBER_SEND = 8
 LOCAL_STRIKE_FINISH_PLANETS = 4
 LOCAL_STRIKE_BIG_TARGET = 120
 
@@ -123,6 +126,9 @@ TUNING_BATCHES = {
         "LOCAL_STRIKE_CANDIDATES",
         "LOCAL_STRIKE_FINISH_PLANETS",
         "LOCAL_STRIKE_BIG_TARGET",
+        "COOP_MIN_PRODUCTION",
+        "COOP_MAX_ETA",
+        "COOP_MIN_MEMBER_SEND",
     ),
     "posture_defense": (
         "FINISH_ADVANTAGE_SCORE",

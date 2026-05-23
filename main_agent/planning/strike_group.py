@@ -42,7 +42,7 @@ def local_strike_group(target, gs, view, committed, retention_floor, retention_m
     candidates = _local_group_sources(target, gs, view, committed, retention_floor, retention_mult,
                                       source_contexts)
     if len(candidates) < 2:
-        return None
+        return None, 0
 
     for group_size in range(2, min(max_group_size, len(candidates)) + 1):
         valid = []
@@ -70,7 +70,7 @@ def local_strike_group(target, gs, view, committed, retention_floor, retention_m
                 -item[1]
             )):
                 send = min(math.ceil(available), remaining)
-                if send <= 0:
+                if send < COOP_MIN_MEMBER_SEND:
                     continue
                 allocation.append((src, send))
                 remaining -= send
@@ -85,8 +85,8 @@ def local_strike_group(target, gs, view, committed, retention_floor, retention_m
                 for src, ships in allocation
             ]
             actual_slowest = max(arrival_times)
-            if target.owner != -1 and actual_slowest - min(arrival_times) > 1:
-                continue  # enemy planet: garrison regrows between waves; wait for tighter window
+            if actual_slowest > COOP_MAX_ETA:
+                continue
             adj2 = race_adjusted_garrison(target, actual_slowest, gs.enemy_fleets, gs.planet_by_id,
                                           gs.orbiting_planet_ids, gs.angular_velocity)
             updated_need = capture_need(target, actual_slowest, friendly_inbound, enemy_inbound,
@@ -97,14 +97,14 @@ def local_strike_group(target, gs, view, committed, retention_floor, retention_m
 
         if valid:
             valid.sort(key=lambda item: (item[0], item[1]))
-            return valid[0][2]
-    return None
+            return valid[0][2], valid[0][0]
+    return None, 0
 
 
 def use_local_strike_group(target, gs, stage, posture=None):
     if stage == "early":
         if target.owner == -1 and target.production >= 2:
-            return 2
+            return 3
         return 0
     if stage == "mid":
         if target.owner != -1 or target.production >= 3:

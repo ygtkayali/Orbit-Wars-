@@ -1,3 +1,16 @@
 - Full check on coop. I mean all of it and try to fix whatevers wrong this time
 - Check how to fix target check constant 2 is too low either a scoring bug which affects that
 -  TODO(known-bug): should project via t_far; system depends on undercount.
+- there is a bug somewhere in the planning, execution area maybe in just coop where when sending ships it doens't look at avaliable and sends from direct ships no retention. 
+-revisit with group-level buffer if orbitalcoop captures start failing — buffer the total needed once then        distribute across members capped at available.
+
+-do something about the available empty actions when critical
+- reduce retention for early games or remove retention all together as base and only keep floors but check the calculations for that just using production level might not be enough. 
+
+-After finding a valid coop group (inside the valid.append path or as a post-filter), check: can any single source in the candidate pool accumulate enough ships to solo-capture within
+  slowest_eta turns? For neutrals, needed = target.ships + 1 regardless of arrival time (no production growth). If source.available + source.production * slowest_eta >= needed, that source
+  will handle it on a future turn — skip the coop.
+
+  This goes in _coop_pass after getting selected, slowest_eta, since we need access to source production and committed state. The check is neutral-only — for enemies, waiting means the enemy
+   produces too, so it's a race and coop is justified. 
+   This would reduce coop max eta and min member send together. 

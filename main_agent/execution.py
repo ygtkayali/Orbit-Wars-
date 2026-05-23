@@ -4,6 +4,7 @@ from .geometry import aim_angle
 
 def intents_to_moves(intents, gs, pending, trace=None):
     moves, already_committed = [], {}
+    coop_staging = {}
     for intent in intents:
         src = gs.planet_by_id.get(intent.from_planet_id)
         if src is None:
@@ -36,8 +37,6 @@ def intents_to_moves(intents, gs, pending, trace=None):
             target_planet = gs.planet_by_id.get(intent.target_planet_id)
             if target_planet is not None:
                 if intent.group_id is None:
-                    # Solo: trust planner's arrival-time threshold instead of
-                    # the current target.ships, which ignores en-route decay.
                     if intent.min_capture > 0 and send < intent.min_capture:
                         if trace is not None:
                             trace.append(
@@ -47,21 +46,36 @@ def intents_to_moves(intents, gs, pending, trace=None):
                             )
                         continue
                 else:
-                    # Coop: keep legacy per-wave check; A3 showed removing it regresses.
-                    if send <= target_planet.ships:
-                        if trace is not None:
-                            trace.append(
-                                f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
-                                f" DROPPED insufficient send (coop)"
-                                f" (send={send}, target_ships={target_planet.ships})"
-                            )
-                        continue
+                    move = [intent.from_planet_id, angle, send]
+                    coop_staging.setdefault(intent.group_id, []).append((intent, move, send))
+                    already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
+                    continue
         moves.append([intent.from_planet_id, angle, send])
         already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
-        pending.record(intent.target_planet_id, send)
+        pending.record(intent.target_planet_id, send, intent.eta)
         if trace is not None:
             trace.append(
                 f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
                 f" MOVE {send} (priority={intent.priority})"
             )
+    for gid, staged in coop_staging.items():
+        total_send = sum(s for _, _, s in staged)
+        target_planet = gs.planet_by_id.get(staged[0][0].target_planet_id)
+        if target_planet is not None and total_send <= target_planet.ships:
+            if trace is not None:
+                for intent, _, send in staged:
+                    trace.append(
+                        f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                        f" DROPPED insufficient send (coop collective)"
+                        f" (send={send}, group_total={total_send}, target_ships={target_planet.ships})"
+                    )
+            continue
+        for intent, move, send in staged:
+            moves.append(move)
+            pending.record(intent.target_planet_id, send, intent.eta)
+            if trace is not None:
+                trace.append(
+                    f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                    f" MOVE {send} (priority={intent.priority}, coop group={gid})"
+                )
     return moves

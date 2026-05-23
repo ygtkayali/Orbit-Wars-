@@ -3,7 +3,7 @@ from ..geometry import aim_angle
 from ..posture import game_stage
 from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
-from ..constants import TARGET_CHECK_LIMIT
+from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION
 from .capture import capture_need, capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
@@ -88,8 +88,10 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
                                     ctx.planned_support, enemy_awareness, gs)
             if option is None:
                 if target.id not in ctx.targeted and target.id not in seen_coop:
-                    coop_needed.append(target)
-                    seen_coop.add(target.id)
+                    if ((target.owner != -1 or target.production >= COOP_MIN_PRODUCTION)
+                            and use_local_strike_group(target, gs, stage) > 0):
+                        coop_needed.append(target)
+                        seen_coop.add(target.id)
                 if trace is not None:
                     trace.append(
                         f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
@@ -98,7 +100,7 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
                         f"{bias_note})"
                     )
                 continue
-            needed, _ = option
+            needed, travel_turns = option
             if aim_angle(src.x, src.y, src.radius, target.id,
                          gs.planet_by_id, gs.orbiting_planet_ids,
                          gs.angular_velocity, needed) is None:
@@ -115,7 +117,8 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
             cap = src.ships - ctx.exec_committed.get(src.id, 0)
             send = buffered_send(needed, src, target.id, gs, stage, cap)
             ctx.intents.append(Intent(src.id, target.id, send, priority,
-                                      min_capture=int(needed)))
+                                      min_capture=int(needed),
+                                      eta=gs.turn + travel_turns))
             ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
             ctx.exec_committed[src.id] = ctx.exec_committed.get(src.id, 0) + send
             ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed
@@ -150,30 +153,31 @@ def _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority,
                 trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
             continue
         fi = {} if finish_mode else ctx.friendly_inbound
-        selected = local_strike_group(target, gs, view, ctx.committed, retention_floor, retention_mult,
-                                      fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
-                                      max_group_size=group_cap,
-                                      source_contexts=source_contexts)
+        selected, slowest_eta = local_strike_group(target, gs, view, ctx.committed, retention_floor, retention_mult,
+                                                    fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
+                                                    max_group_size=group_cap,
+                                                    source_contexts=source_contexts)
         if selected is None:
             if trace is not None:
                 trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
             continue
-        # Per-member buffering. Same dual-counter scheme as solo: planning
-        # commits track `ships`; exec_committed tracks buffered send.
-        buffered_members = []
+        # No per-member buffering: send exactly the allocation from
+        # local_strike_group. Per-member buffered_send inflates each wave
+        # independently (2-2.5x), compounding across members and blowing
+        # past reserves. TODO: revisit with group-level buffer if orbital
+        # coop captures start failing — buffer the total needed once, then
+        # distribute across members capped at available.
+        coop_eta = gs.turn + slowest_eta
         for src_obj, ships in selected:
-            cap = src_obj.ships - ctx.exec_committed.get(src_obj.id, 0)
-            send = buffered_send(ships, src_obj, target.id, gs, stage, cap)
-            buffered_members.append((src_obj, ships, send))
-        for src_obj, ships, send in buffered_members:
-            ctx.intents.append(Intent(src_obj.id, target.id, send, priority, group_id=target.id))
+            ctx.intents.append(Intent(src_obj.id, target.id, ships, priority,
+                                      group_id=target.id, eta=coop_eta))
             ctx.committed[src_obj.id] = ctx.committed.get(src_obj.id, 0) + ships
-            ctx.exec_committed[src_obj.id] = ctx.exec_committed.get(src_obj.id, 0) + send
-        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(s for _, s, _ in buffered_members)
+            ctx.exec_committed[src_obj.id] = ctx.exec_committed.get(src_obj.id, 0) + ships
+        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(s for _, s in selected)
         ctx.targeted.add(target.id)
         if trace is not None:
             trace.append(
                 f"  [coop #{target.id}]: FIRE group"
-                f" {[(src_obj.id, send) for src_obj, _, send in buffered_members]}"
-                f" total={sum(send for _, _, send in buffered_members)}"
+                f" {[(src_obj.id, ships) for src_obj, ships in selected]}"
+                f" total={sum(ships for _, ships in selected)}"
             )

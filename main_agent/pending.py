@@ -9,21 +9,24 @@ from dataclasses import dataclass, field
 
 @dataclass
 class PendingFleets:
-    by_target: dict = field(default_factory=dict)
+    by_target: dict = field(default_factory=dict)   # tid -> (ships, eta_turn)
 
     def refresh(self, gs, view):
-        """Drop entries for targets we've captured or that no longer have
-        inbound friendly fleets — they've either arrived or been lost."""
+        """Drop entries for targets we've captured or whose fleets have
+        arrived (ETA passed and no more inbound)."""
         for tid in list(self.by_target):
             planet = gs.planet_by_id.get(tid)
             if planet is None or planet.owner == gs.player:
                 del self.by_target[tid]
                 continue
-            if view.inbound_friendly[tid] == 0:
+            _, eta_turn = self.by_target[tid]
+            if gs.turn >= eta_turn and view.inbound_friendly[tid] == 0:
                 del self.by_target[tid]
 
-    def record(self, target_id, ships):
-        self.by_target[target_id] = self.by_target.get(target_id, 0) + ships
+    def record(self, target_id, ships, eta_turn):
+        existing_ships, existing_eta = self.by_target.get(target_id, (0, 0))
+        self.by_target[target_id] = (existing_ships + ships, max(existing_eta, eta_turn))
 
     def get(self, target_id):
-        return self.by_target.get(target_id, 0)
+        entry = self.by_target.get(target_id)
+        return entry[0] if entry else 0
