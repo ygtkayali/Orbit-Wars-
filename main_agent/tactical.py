@@ -10,12 +10,13 @@ from dataclasses import dataclass
 
 from .analysis import (
     _required_garrison,
+    anticipated_threat_gap,
     inbound_enemy_ships,
     inbound_friendly_ships,
     inbound_owner_waves,
     threat_info,
 )
-from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS
+from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, FUTURE_THREAT_HORIZON
 from .sources import _security_at
 
 
@@ -35,6 +36,7 @@ class TacticalView:
     inbound_enemy:     dict   # planet_id -> ships count
     threat:            dict   # planet_id -> (level, eta), my_planets only
     required_garrison: dict   # planet_id -> float, my_planets only
+    future_gap:        dict   # planet_id -> (gap, eta), my_planets only — friendly-aware horizon projection
     security:          dict   # planet_id -> ally share in [0,1], my_planets only
     target_security:   dict   # planet_id -> ally share in [0,1], ALL planets
     enemy_battles:     dict   # planet_id -> EnemyBattleOpportunity
@@ -62,11 +64,18 @@ class TacticalView:
                                      gs.orbiting_planet_ids, gs.angular_velocity)
             for p in gs.my_planets
         }
+        future_gap = {
+            p.id: anticipated_threat_gap(
+                p, gs.enemy_fleets, gs.my_fleets, gs.planet_by_id,
+                gs.orbiting_planet_ids, gs.angular_velocity, FUTURE_THREAT_HORIZON,
+            )
+            for p in gs.my_planets
+        }
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
         target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
         enemy_battles = _enemy_battle_opportunities(gs)
         return cls(inbound_friendly, inbound_enemy, threat, required_garrison,
-                   security, target_security, enemy_battles)
+                   future_gap, security, target_security, enemy_battles)
 
 
 def _enemy_battle_opportunities(gs):

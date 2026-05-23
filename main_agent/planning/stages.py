@@ -1,4 +1,3 @@
-from ..analysis import _gather_threat_waves, _inbound_waves
 from ..constants import (
     FUTURE_THREAT_HORIZON,
     RETENTION_EARLY, RETENTION_LATE, RETENTION_MID,
@@ -38,39 +37,6 @@ def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
     targets = gs.neutral_planets + gs.enemy_planets
     return source_first_assignments(gs, view, targets, RETENTION_EARLY, 1.0, "expand", 0.25,
                                     pending, committed, trace=trace, source_contexts=source_contexts)
-
-
-def _future_threat_gap(planet, gs, view, horizon):
-    """Return the largest projected garrison deficit within the horizon."""
-    enemy_waves = _gather_threat_waves(
-        planet, gs.enemy_fleets, gs.planet_by_id,
-        gs.orbiting_planet_ids, gs.angular_velocity,
-    )
-    if not enemy_waves:
-        return 0, None
-    friendly_waves = sorted(_inbound_waves(
-        planet.id, gs.my_fleets, gs.planet_by_id,
-        gs.orbiting_planet_ids, gs.angular_velocity,
-    ))
-
-    enemy_cum = 0
-    friendly_cum = 0
-    e_idx = f_idx = 0
-    worst_gap = 0
-    worst_eta = None
-    for T in range(1, horizon + 1):
-        while e_idx < len(enemy_waves) and enemy_waves[e_idx][0] <= T:
-            enemy_cum += enemy_waves[e_idx][1]
-            e_idx += 1
-        while f_idx < len(friendly_waves) and friendly_waves[f_idx][0] <= T:
-            friendly_cum += friendly_waves[f_idx][1]
-            f_idx += 1
-        garrison = planet.ships + planet.production * T + friendly_cum - enemy_cum
-        gap = -garrison
-        if gap > worst_gap:
-            worst_gap = gap
-            worst_eta = T
-    return worst_gap, worst_eta
 
 
 def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=None,
@@ -162,7 +128,7 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
                     )
             continue
 
-        gap, gap_eta = _future_threat_gap(planet, gs, view, FUTURE_THREAT_HORIZON)
+        gap, gap_eta = view.future_gap[planet.id]
         if gap <= 0:
             continue
         needed = int(gap)

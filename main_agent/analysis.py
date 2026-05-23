@@ -85,6 +85,47 @@ def threat_level(planet, enemy_fleets, planet_by_id,
     return tl
 
 
+def anticipated_threat_gap(planet, enemy_fleets, my_fleets, planet_by_id,
+                           orbiting_planet_ids=None, angular_velocity=0.0,
+                           horizon=FUTURE_THREAT_HORIZON):
+    """Largest projected garrison deficit within `horizon`, friendly-aware.
+
+    Walks the combined enemy+friendly wave timeline and tracks the worst
+    point at which `ships + production*T + friendly_cum - enemy_cum` goes
+    negative. Returns (worst_gap, worst_eta), or (0, None) if no enemy
+    waves are inbound or the planet stays solvent across the horizon.
+    """
+    enemy_waves = _gather_threat_waves(
+        planet, enemy_fleets, planet_by_id,
+        orbiting_planet_ids, angular_velocity,
+    )
+    if not enemy_waves:
+        return 0, None
+    friendly_waves = sorted(_inbound_waves(
+        planet.id, my_fleets, planet_by_id,
+        orbiting_planet_ids, angular_velocity,
+    ))
+
+    enemy_cum = 0
+    friendly_cum = 0
+    e_idx = f_idx = 0
+    worst_gap = 0
+    worst_eta = None
+    for T in range(1, horizon + 1):
+        while e_idx < len(enemy_waves) and enemy_waves[e_idx][0] <= T:
+            enemy_cum += enemy_waves[e_idx][1]
+            e_idx += 1
+        while f_idx < len(friendly_waves) and friendly_waves[f_idx][0] <= T:
+            friendly_cum += friendly_waves[f_idx][1]
+            f_idx += 1
+        garrison = planet.ships + planet.production * T + friendly_cum - enemy_cum
+        gap = -garrison
+        if gap > worst_gap:
+            worst_gap = gap
+            worst_eta = T
+    return worst_gap, worst_eta
+
+
 
 
 def planet_value(planet, turns_remaining):
