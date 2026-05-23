@@ -111,6 +111,8 @@ def combat_posture(gs, view):
         return Posture("finish", 0.45, True,  prod_share, ship_share, available_ratio, advantage)
     if advantage >= PRESS_ADVANTAGE_SCORE:
         return Posture("press",  0.7,  False, prod_share, ship_share, available_ratio, advantage)
+    if game_stage(gs) == "early" and not defensive_pressure(gs, view):
+        return Posture("balanced", 1.0, False, prod_share, ship_share, available_ratio, advantage)
     if advantage <= DEFEND_ADVANTAGE_SCORE:
         return Posture("defend", 1.5,  True,  prod_share, ship_share, available_ratio, advantage)
     return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)

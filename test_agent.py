@@ -30,10 +30,10 @@ logging.disable(logging.INFO)
 from kaggle_environments import make
 
 NEW_AGENT        = "main.py"
-DEFAULT_BASELINE = "old_top_agent.py"
-FOUR_PLAYER_AGENTS = ["main.py", "orbit_1200.py", "example.py", "old_top_agent.py"]
+DEFAULT_BASELINE = "old_top_agent1v1.py"
+FOUR_PLAYER_AGENTS = ["main.py", "orbit_1200.py", "example.py", "old_top_agent1v1.py"]
 DEFAULT_N        = 25
-SNAPSHOT_TURNS   = [15, 40, 100, 350]  # very early, opening end, early end, mid end
+SNAPSHOT_TURNS   = [15, 40, 100,200, 350]  # very early, opening end, early end, mid end
 STALL_THRESHOLD  = 499                 # games at or beyond this turn are stalls
 
 _AGENT_CACHE = {}
@@ -284,6 +284,7 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
     snap_ships  = {t: [] for t in SNAPSHOT_TURNS}
     snap_pl     = {t: [] for t in SNAPSHOT_TURNS}
     snap_prod   = {t: [] for t in SNAPSHOT_TURNS}
+    snap_ships_by_outcome = {o: {t: [] for t in SNAPSHOT_TURNS} for o in ("W", "L", "D")}
 
     # Side-split tracking
     side_results = {"new=P0": {"W": 0, "L": 0, "D": 0, "ships": []},
@@ -355,6 +356,7 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
             dv = snap["production"]
             if sv[new_idx] != -1 and sv[opp_idx] != -1:
                 snap_ships[t].append(sv[new_idx] - sv[opp_idx])
+                snap_ships_by_outcome[outcome][t].append(sv[new_idx] - sv[opp_idx])
             if pv[new_idx] != -1 and pv[opp_idx] != -1:
                 snap_pl[t].append(pv[new_idx] - pv[opp_idx])
             if dv[new_idx] != -1 and dv[opp_idx] != -1:
@@ -383,6 +385,15 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
     print(f"  {'final':>6}   {_sfmt(_avg(ship_deltas)):>8}   "
           f"{_sfmt(_avg(planet_deltas)):>10}   {_sfmt(_avg(prod_deltas)):>7}")
 
+    if losses > 0:
+        print(f"\n  ── snapshot ships (losses only, {losses} games) ──")
+        print(f"  {'turn':>6}   {'ships Δ':>8}")
+        print(f"  {'------':>6}   {'--------':>8}")
+        for t in SNAPSHOT_TURNS:
+            lst = snap_ships_by_outcome["L"][t]
+            if lst:
+                print(f"  {t:>6}   {_sfmt(_avg(lst)):>8}")
+
     print(f"\n  ── accumulated advantage ──")
     print(f"  avg {_sfmt(_avg(accumulated_list))}   median {_sfmt(_median(accumulated_list))}")
 
@@ -401,6 +412,15 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
         s_avg  = _sfmt(_avg(sr["ships"])) if sr["ships"] else "n/a"
         print(f"  {side}: {sr['W']}W / {sr['L']}L / {sr['D']}D  "
               f"win%={pct:.0f}%   avg ship_Δ {s_avg}")
+    sr0 = side_results["new=P0"]
+    sr1 = side_results["new=P1"]
+    n0  = sr0["W"] + sr0["L"] + sr0["D"]
+    n1  = sr1["W"] + sr1["L"] + sr1["D"]
+    p0_pct = 100.0 * sr0["W"] / n0 if n0 else 0.0
+    p1_pct = 100.0 * sr1["W"] / n1 if n1 else 0.0
+    if abs(p0_pct - p1_pct) > 15:
+        print(f"  !! side asymmetry: {abs(p0_pct - p1_pct):.0f}pp gap"
+              f" (P0={p0_pct:.0f}% vs P1={p1_pct:.0f}%)")
 
     print(f"\n  ── ship delta by outcome ──")
     for outcome, label in (("W", "wins"), ("L", "losses"), ("D", "draws")):
@@ -573,6 +593,11 @@ def main():
         "--turns", type=int, default=None,
         help="Optional max episode steps for faster metric screening (default: full game)",
     )
+    parser.add_argument(
+        "--canary", default=None,
+        metavar="PATH",
+        help="Run a second suite vs this baseline after the main one (absolute-strength check)",
+    )
     args = parser.parse_args()
 
     seeds = list(range(args.n))
@@ -600,6 +625,15 @@ def main():
     print(f"Baseline  : {args.baseline}")
     print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
     suite_compare(args.baseline, seeds, args.debug, args.workers, args.turns)
+
+    if args.canary:
+        if not os.path.exists(args.canary):
+            print(f"\nCanary baseline not found: {args.canary}")
+        else:
+            print(f"\nNew agent : {NEW_AGENT}")
+            print(f"Canary    : {args.canary}")
+            print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
+            suite_compare(args.canary, seeds, args.debug, args.workers, args.turns)
 
 
 if __name__ == "__main__":

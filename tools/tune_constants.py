@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Tune main_agent constants with paired-seed Orbit Wars evaluations.
+
+The script keeps tuning isolated from source edits. Candidate values are passed
+through ORBIT_WARS_CONSTANT_OVERRIDES, so main_agent/constants.py only changes
+when a human copies an accepted result back into the file.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from main_agent import constants
+from test_agent import (
+    DEFAULT_BASELINE,
+    NEW_AGENT,
+    SNAPSHOT_TURNS,
+    STALL_THRESHOLD,
+    run_episode,
+)
+import test_agent
+
+
+SEED_SPLITS = {
+    "smoke": tuple(range(0, 5)),
+    "tune": tuple(range(1000, 1025)),
+    "validation": tuple(range(2000, 2050)),
+    "holdout": tuple(range(3000, 3075)),
+}
+
+INTEGER_CONSTANTS = {
+    "RETENTION_EARLY",
+    "RETENTION_MID",
+    "RETENTION_LATE",
+    "EARLY_END",
+    "MID_END",
+    "OPENING_SAFE_END",
+    "OPENING_END",
+    "MAX_INBOUND_ETA",
+    "STATIC_BUFFER_PROD_THRESHOLD",
+    "LOCAL_STRIKE_GROUP_SIZE",
+    "LOCAL_STRIKE_CANDIDATES",
+    "LOCAL_STRIKE_FINISH_PLANETS",
+    "LOCAL_STRIKE_BIG_TARGET",
+    "BR_POSTURE_MIN_TURN",
+    "DEFENSIVE_THREAT_COUNT",
+    "DEFENSIVE_HARD_THREAT_COUNT",
+    "TARGET_CHECK_LIMIT",
+    "BR_ENEMY_BATTLE_MAX_ETA",
+    "BR_ENEMY_BATTLE_WEAK_SHIPS",
+    "BR_OPENING_NEUTRAL_TURN_LIMIT",
+    "BR_ROTATING_NEUTRAL_LONG_TRAVEL",
+}
+
+MIN_VALUES = {
+    "RETENTION_EARLY": 0,
+    "RETENTION_MID": 0,
+    "RETENTION_LATE": 0,
+    "OPENING_SAFE_END": 1,
+    "OPENING_END": 5,
+    "EARLY_END": 30,
+    "MID_END": 150,
+    "MAX_INBOUND_ETA": 10,
+    "RETENTION_PROD_FACTOR_SAFE": 0.0,
+    "RETENTION_PROD_FACTOR_OPENING": 0.0,
+    "RETENTION_PROD_FACTOR": 0.0,
+    "HOLD_HALFLIFE": 1.0,
+    "HOLD_HALFLIFE_EARLY": 1.0,
+    "ORBITAL_BUFFER_AV_REF": 0.001,
+    "SECURITY_HALFLIFE": 1.0,
+    "EXPOSED_SECURITY_THRESHOLD": 0.05,
+    "TARGET_CHECK_LIMIT": 1,
+}
+
+MAX_VALUES = {
+    "EXPOSED_SECURITY_THRESHOLD": 0.95,
+    "TARGET_CHECK_LIMIT": 8,
+    "STATIC_BUFFER_PROD_THRESHOLD": 8,
+    "LOCAL_STRIKE_GROUP_SIZE": 10,
+    "LOCAL_STRIKE_CANDIDATES": 16,
+    "LOCAL_STRIKE_FINISH_PLANETS": 10,
+    "DEFENSIVE_THREAT_COUNT": 6,
+    "DEFENSIVE_HARD_THREAT_COUNT": 8,
+}
+
+
+def _base_value(name):
+    return getattr(constants, name)
+
+
+def _range_for(name):
+    value = _base_value(name)
+    if name in INTEGER_CONSTANTS:
+        lo = int(math.floor(value * 0.7))
+        hi = int(math.ceil(value * 1.3))
+        if value == 0:
+            hi = 4
+        lo = max(MIN_VALUES.get(name, 0), lo)
+        hi = min(MAX_VALUES.get(name, max(lo + 1, hi)), hi)
+        return lo, max(lo, hi)
+
+    lo = float(value) * 0.7
+    hi = float(value) * 1.3
+    if value == 0:
+        hi = 0.5
+    lo = max(MIN_VALUES.get(name, 0.0), lo)
+    hi = min(MAX_VALUES.get(name, max(lo + 0.001, hi)), hi)
+    return lo, max(lo, hi)
+
+
+def _sample_value(name, rng):
+    lo, hi = _range_for(name)
+    if name in INTEGER_CONSTANTS:
+        return rng.randint(int(lo), int(hi))
+    return round(rng.uniform(float(lo), float(hi)), 4)
+
+
+def sample_overrides(batch_names, rng):
+    names = []
+    for batch_name in batch_names:
+        names.extend(constants.TUNING_BATCHES[batch_name])
+    return {name: _sample_value(name, rng) for name in names}
+
+
+def _clear_agent_modules():
+    test_agent._AGENT_CACHE.clear()
+    for module_name in list(sys.modules):
+        if module_name == "main" or module_name.startswith("main_agent"):
+            sys.modules.pop(module_name, None)
+
+
+def _run_job(job):
+    seed, new_is_p1, overrides, baseline, debug, turns = job
+    if overrides:
+        os.environ["ORBIT_WARS_CONSTANT_OVERRIDES"] = json.dumps(overrides, sort_keys=True)
+    else:
+        os.environ.pop("ORBIT_WARS_CONSTANT_OVERRIDES", None)
+    _clear_agent_modules()
+
+    agents = [baseline, NEW_AGENT] if new_is_p1 else [NEW_AGENT, baseline]
+    new_idx = 1 if new_is_p1 else 0
+    opp_idx = 1 - new_idx
+    data = run_episode(agents, seed, debug=debug, turns=turns)
+    return seed, new_idx, opp_idx, data
+
+
+def _avg(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def _outcome_for_reward(reward):
+    if reward is None:
+        return "draw"
+    if reward > 0:
+        return "win"
+    if reward < 0:
+        return "loss"
+    return "draw"
+
+
+def _is_terminal_game(data, turns):
+    if turns is not None and data["game_len"] >= max(0, turns - 1):
+        return False
+    statuses = data.get("statuses") or []
+    if all(status == "DONE" for status in statuses):
+        return True
+    return False
+
+
+def _is_stall_game(data):
+    return data["game_len"] >= STALL_THRESHOLD
+
+
+def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, turns=None):
+    jobs = [
+        (seed, new_is_p1, overrides, baseline, debug, turns)
+        for seed in seeds
+        for new_is_p1 in (False, True)
+    ]
+    max_workers = workers or min(len(jobs), os.cpu_count() or 4)
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        results = list(executor.map(_run_job, jobs))
+
+    raw_wins = raw_losses = raw_draws = 0
+    wins = losses = draws = errors = 0
+    truncated_count = 0
+    stall_count = 0
+    terminal_count = 0
+    scored_count = 0
+    status_counts = {}
+    ship_deltas = []
+    planet_deltas = []
+    prod_deltas = []
+    accumulated = []
+    game_lengths = []
+    snap_ships = {turn: [] for turn in SNAPSHOT_TURNS}
+    snap_planets = {turn: [] for turn in SNAPSHOT_TURNS}
+    snap_prod = {turn: [] for turn in SNAPSHOT_TURNS}
+    side = {
+        "new=P0": {"wins": 0, "losses": 0, "draws": 0, "raw_wins": 0, "raw_losses": 0, "raw_draws": 0},
+        "new=P1": {"wins": 0, "losses": 0, "draws": 0, "raw_wins": 0, "raw_losses": 0, "raw_draws": 0},
+    }
+
+    for seed, new_idx, opp_idx, data in results:
+        if data.get("error"):
+            errors += 1
+            continue
+        reward = data["rewards"][new_idx]
+        side_key = "new=P1" if new_idx == 1 else "new=P0"
+        raw_outcome = _outcome_for_reward(reward)
+        if raw_outcome == "win":
+            raw_wins += 1
+            side[side_key]["raw_wins"] += 1
+        elif raw_outcome == "loss":
+            raw_losses += 1
+            side[side_key]["raw_losses"] += 1
+        else:
+            raw_draws += 1
+            side[side_key]["raw_draws"] += 1
+
+        terminal = _is_terminal_game(data, turns)
+        stalled = _is_stall_game(data)
+        if terminal:
+            terminal_count += 1
+        else:
+            truncated_count += 1
+        if stalled:
+            stall_count += 1
+        status_key = ",".join(str(status) for status in data.get("statuses", ()))
+        status_counts[status_key] = status_counts.get(status_key, 0) + 1
+
+        if terminal and not stalled:
+            scored_count += 1
+            if raw_outcome == "win":
+                wins += 1
+                side[side_key]["wins"] += 1
+            elif raw_outcome == "loss":
+                losses += 1
+                side[side_key]["losses"] += 1
+            else:
+                draws += 1
+                side[side_key]["draws"] += 1
+
+        ships = data["ships"]
+        planets = data["planets"]
+        prods = data["production"]
+        ship_deltas.append(ships[new_idx] - ships[opp_idx])
+        planet_deltas.append(planets[new_idx] - planets[opp_idx])
+        prod_deltas.append(prods[new_idx] - prods[opp_idx])
+        game_lengths.append(data["game_len"])
+        accumulated.append(data["accumulated"] if new_idx == 0 else -data["accumulated"])
+
+        for turn, snap in data["snapshots"].items():
+            if data["game_len"] < turn:
+                continue
+            snap_ships[turn].append(snap["ships"][new_idx] - snap["ships"][opp_idx])
+            snap_planets[turn].append(snap["planets"][new_idx] - snap["planets"][opp_idx])
+            snap_prod[turn].append(snap["production"][new_idx] - snap["production"][opp_idx])
+
+    raw_clean = raw_wins + raw_losses + raw_draws
+    raw_win_rate = raw_wins / raw_clean if raw_clean else 0.0
+    win_rate = wins / scored_count if scored_count else 0.0
+    side_gap = abs(side["new=P0"]["wins"] - side["new=P1"]["wins"])
+    objective = (
+        1000.0 * win_rate
+        + 0.02 * _avg(accumulated)
+        + 2.0 * _avg(snap_prod.get(100, []))
+        + 1.0 * _avg(snap_prod.get(350, []))
+        + 0.2 * _avg(ship_deltas)
+        - 500.0 * errors
+        - 35.0 * stall_count
+        - 10.0 * truncated_count
+        - 10.0 * side_gap
+    )
+
+    return {
+        "objective": round(objective, 4),
+        "games": len(results),
+        "clean_games": raw_clean,
+        "terminal_games": terminal_count,
+        "scored_games": scored_count,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "raw_wins": raw_wins,
+        "raw_losses": raw_losses,
+        "raw_draws": raw_draws,
+        "errors": errors,
+        "win_rate": round(win_rate, 4),
+        "raw_win_rate": round(raw_win_rate, 4),
+        "avg_ship_delta": round(_avg(ship_deltas), 2),
+        "avg_planet_delta": round(_avg(planet_deltas), 2),
+        "avg_prod_delta": round(_avg(prod_deltas), 2),
+        "avg_accumulated": round(_avg(accumulated), 2),
+        "avg_game_len": round(_avg(game_lengths), 2),
+        "stall_count": stall_count,
+        "truncated_count": truncated_count,
+        "status_counts": status_counts,
+        "side": side,
+        "snapshots": {
+            str(turn): {
+                "games": len(snap_ships[turn]),
+                "ship_delta": round(_avg(snap_ships[turn]), 2),
+                "planet_delta": round(_avg(snap_planets[turn]), 2),
+                "prod_delta": round(_avg(snap_prod[turn]), 2),
+            }
+            for turn in SNAPSHOT_TURNS
+        },
+    }
+
+
+def print_batches():
+    for batch_name, names in constants.TUNING_BATCHES.items():
+        print(batch_name)
+        for name in names:
+            lo, hi = _range_for(name)
+            print(f"  {name} = {_base_value(name)!r}  range=[{lo}, {hi}]")
+
+
+def _load_overrides(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if "overrides" in data:
+        return data["overrides"]
+    return data
+
+
+def _write_result(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def random_search(args):
+    rng = random.Random(args.random_seed)
+    seeds = SEED_SPLITS[args.split]
+    trials = []
+
+    current = evaluate_overrides({}, seeds, args.baseline, args.debug, args.workers, args.turns)
+    best = {"trial": "current", "overrides": {}, "metrics": current}
+    trials.append(best)
+    print(
+        f"current objective={current['objective']} "
+        f"scored={current['wins']}W/{current['losses']}L/{current['draws']}D "
+        f"raw={current['raw_wins']}W/{current['raw_losses']}L/{current['raw_draws']}D "
+        f"truncated={current['truncated_count']} stalls={current['stall_count']} errors={current['errors']}"
+    )
+
+    for trial_idx in range(args.trials):
+        overrides = sample_overrides(args.batch, rng)
+        metrics = evaluate_overrides(overrides, seeds, args.baseline, args.debug, args.workers, args.turns)
+        record = {"trial": trial_idx, "overrides": overrides, "metrics": metrics}
+        trials.append(record)
+        if metrics["objective"] > best["metrics"]["objective"]:
+            best = record
+        print(
+            f"trial={trial_idx:03d} objective={metrics['objective']} "
+            f"scored={metrics['wins']}W/{metrics['losses']}L/{metrics['draws']}D "
+            f"raw={metrics['raw_wins']}W/{metrics['raw_losses']}L/{metrics['raw_draws']}D "
+            f"truncated={metrics['truncated_count']} stalls={metrics['stall_count']} "
+            f"errors={metrics['errors']} best={best['metrics']['objective']}"
+        )
+
+    return {"method": "random", "split": args.split, "batches": args.batch, "best": best, "trials": trials}
+
+
+def optuna_search(args):
+    try:
+        import optuna
+    except ImportError as exc:
+        raise SystemExit("Optuna is not installed. Use --method random or install optuna.") from exc
+
+    seeds = SEED_SPLITS[args.split]
+    trial_records = []
+
+    def objective(trial):
+        overrides = {}
+        for batch_name in args.batch:
+            for name in constants.TUNING_BATCHES[batch_name]:
+                lo, hi = _range_for(name)
+                if name in INTEGER_CONSTANTS:
+                    overrides[name] = trial.suggest_int(name, int(lo), int(hi))
+                else:
+                    overrides[name] = trial.suggest_float(name, float(lo), float(hi))
+        metrics = evaluate_overrides(overrides, seeds, args.baseline, args.debug, args.workers, args.turns)
+        trial_records.append({"trial": trial.number, "overrides": overrides, "metrics": metrics})
+        return metrics["objective"]
+
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=args.trials)
+    best = max(trial_records, key=lambda item: item["metrics"]["objective"])
+    return {"method": "optuna", "split": args.split, "batches": args.batch, "best": best, "trials": trial_records}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Tune Orbit Wars main_agent constants")
+    parser.add_argument("--list-batches", action="store_true", help="Show tuning batches and default ranges")
+    parser.add_argument("--batch", action="append", choices=sorted(constants.TUNING_BATCHES), help="Batch to tune; repeatable")
+    parser.add_argument("--method", choices=("random", "optuna"), default="random")
+    parser.add_argument("--trials", type=int, default=10)
+    parser.add_argument("--split", choices=sorted(SEED_SPLITS), default="tune")
+    parser.add_argument("--baseline", default=DEFAULT_BASELINE)
+    parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--turns", type=int, default=None)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--random-seed", type=int, default=1729)
+    parser.add_argument("--evaluate-overrides", help="Evaluate a JSON override file instead of searching")
+    parser.add_argument("--output", default="tools/tuning_results/latest.json")
+    args = parser.parse_args()
+
+    if args.list_batches:
+        print_batches()
+        return
+
+    if args.evaluate_overrides:
+        overrides = _load_overrides(args.evaluate_overrides)
+        metrics = evaluate_overrides(
+            overrides, SEED_SPLITS[args.split], args.baseline, args.debug, args.workers, args.turns
+        )
+        payload = {"method": "evaluate", "split": args.split, "overrides": overrides, "metrics": metrics}
+        _write_result(REPO_ROOT / args.output, payload)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+
+    if not args.batch:
+        raise SystemExit("Choose at least one --batch, or use --list-batches.")
+
+    if args.method == "optuna":
+        payload = optuna_search(args)
+    else:
+        payload = random_search(args)
+
+    _write_result(REPO_ROOT / args.output, payload)
+    print(f"wrote {args.output}")
+    print("best:")
+    print(json.dumps(payload["best"], indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

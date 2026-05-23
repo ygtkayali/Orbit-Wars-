@@ -3,7 +3,7 @@ from ..geometry import aim_angle
 from ..posture import game_stage
 from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
-from ..constants import ENABLE_ROI_RERANK, TARGET_CHECK_LIMIT
+from ..constants import TARGET_CHECK_LIMIT
 from .capture import capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
@@ -68,7 +68,7 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
         )
 
         top = scored[:TARGET_CHECK_LIMIT]
-        if ENABLE_ROI_RERANK and stage in ("mid", "late"):
+        if stage in ("mid", "late"):
             top = sorted(
                 top,
                 key=lambda x: target_roi(x[0], src, available, gs, view, stage,

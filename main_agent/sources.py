@@ -105,7 +105,10 @@ def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
                              ("reinforce", "expand", "attack"), 1.05,
                              False, False, False, False, security, 0.0,
                              "safe back source near exposed orbiting front")
-    if stage == "early":
+    # Early expansion: only when we're not on the back foot. In defend posture
+    # even during early stage, fall through to the posture-aware default so we
+    # don't lock outgoing into ("expand", "attack") while losing.
+    if stage == "early" and posture.mode != "defend":
         return SourceContext(src.id, SourceRole.EXPANDER,
                              ("expand", "attack"), 1.0,
                              is_orbiting, False, False, False, security, 0.0,

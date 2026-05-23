@@ -22,11 +22,8 @@ def score_target(target, src, available, gs, view, stage):
     ))
     counter_factor = COUNTER_ATTACK_FACTOR if recently_launched else 1.0
     garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
-    territorial = 1.0
-    if ENABLE_TERRITORIAL_SCORING and stage == "early":
-        territorial = (1.0 - TERRITORIAL_WEIGHT) + TERRITORIAL_WEIGHT * view.target_security[target.id]
     if stage == "early":
-        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * territorial
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
         score = gross / max(1, garrison_cost)
     else:
         gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
