@@ -4,7 +4,7 @@ from ..posture import game_stage
 from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
 from ..constants import TARGET_CHECK_LIMIT
-from .capture import capture_option
+from .capture import capture_need, capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
 
@@ -78,6 +78,12 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
 
         fired = False
         for target, score, bias_note in top:
+            if capture_need(target, 0, ctx.friendly_inbound, ctx.enemy_inbound,
+                            ctx.planned_support, enemy_awareness) <= 0:
+                ctx.targeted.add(target.id)
+                if trace is not None:
+                    trace.append(f"  [#{src.id}->{target.id}]: skip, already covered by in-flight ships")
+                continue
             option = capture_option(target, src, available, fi, ctx.enemy_inbound,
                                     ctx.planned_support, enemy_awareness, gs)
             if option is None:
