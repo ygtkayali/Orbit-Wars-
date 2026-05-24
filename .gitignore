@@ -1,5 +1,6 @@
-__pycache__
-Replays/
-Reports/
+__pycache__/
+*.py[cod]
+Replays
+Reports
 trace*.txt
-main_agent/__pycache__/
+main_agent/__pycache__

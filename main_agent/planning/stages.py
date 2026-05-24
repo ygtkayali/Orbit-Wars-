@@ -1,5 +1,6 @@
 from ..constants import (
     FUTURE_THREAT_HORIZON,
+    MIN_SHIPS_REINFORCE,
     RETENTION_EARLY, RETENTION_LATE, RETENTION_MID,
 )
 from ..geometry import distance, travel_time
@@ -83,6 +84,7 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
                 available = src.ships - committed[src.id] - reserve
                 send = min(available, needed)
                 if send <= 0: continue
+                if send < MIN_SHIPS_REINFORCE and send < needed: continue
                 dist = distance(src.x, src.y, planet.x, planet.y)
                 if travel_time(send, dist) > enemy_eta:
                     break
@@ -165,6 +167,7 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
             available = src.ships - committed[src.id] - reserve
             send = min(available, needed)
             if send <= 0: continue
+            if send < MIN_SHIPS_REINFORCE and send < needed: continue
             dist = distance(src.x, src.y, planet.x, planet.y)
             if travel_time(send, dist) > gap_eta:
                 break

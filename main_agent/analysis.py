@@ -265,6 +265,20 @@ def inbound_enemy_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_i
     return _inbound_ships(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
 
 
+def inbound_enemy_pressure(planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
+    """ETA-weighted enemy threat: sum of ships/eta for each inbound fleet.
+
+    Imminent fleets dominate; distant fleets contribute proportionally less.
+    """
+    return sum(
+        ships / eta
+        for eta, ships in _inbound_waves(
+            planet_id, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity
+        )
+        if eta > 0
+    )
+
+
 def inbound_friendly_ships_near_eta(planet_id, my_fleets, planet_by_id, arrival_eta,
                                     orbiting_planet_ids=None, angular_velocity=0.0,
                                     window=1):

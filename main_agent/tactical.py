@@ -12,6 +12,7 @@ from .analysis import (
     _required_garrison,
     anticipated_threat_gap,
     compute_exposure_pressure,
+    inbound_enemy_pressure,
     inbound_enemy_ships,
     inbound_friendly_ships,
     inbound_owner_waves,
@@ -33,8 +34,9 @@ class EnemyBattleOpportunity:
 
 @dataclass
 class TacticalView:
-    inbound_friendly:  dict   # planet_id -> ships count
-    inbound_enemy:     dict   # planet_id -> ships count
+    inbound_friendly:        dict   # planet_id -> ships count
+    inbound_enemy:           dict   # planet_id -> ships count
+    inbound_enemy_pressure:  dict   # planet_id -> ETA-weighted enemy threat (ships/eta sum)
     threat:            dict   # planet_id -> (level, eta), my_planets only
     required_garrison: dict   # planet_id -> float, my_planets only
     future_gap:               dict   # planet_id -> (gap, eta), my_planets only — friendly-aware horizon projection
@@ -55,6 +57,11 @@ class TacticalView:
         inbound_enemy = {
             pid: inbound_enemy_ships(pid, gs.enemy_fleets, gs.planet_by_id,
                                      gs.orbiting_planet_ids, gs.angular_velocity)
+            for pid in pids
+        }
+        inbound_enemy_pressure_map = {
+            pid: inbound_enemy_pressure(pid, gs.enemy_fleets, gs.planet_by_id,
+                                        gs.orbiting_planet_ids, gs.angular_velocity)
             for pid in pids
         }
         threat = {
@@ -88,7 +95,7 @@ class TacticalView:
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
         target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
         enemy_battles = _enemy_battle_opportunities(gs)
-        return cls(inbound_friendly, inbound_enemy, threat, required_garrison,
+        return cls(inbound_friendly, inbound_enemy, inbound_enemy_pressure_map, threat, required_garrison,
                    future_gap, future_required_garrison, exposure, security, target_security, enemy_battles)
 
 

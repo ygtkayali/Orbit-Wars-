@@ -67,7 +67,17 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
             reverse=True,
         )
 
-        top = scored[:TARGET_CHECK_LIMIT]
+        uncovered = []
+        for t, s, b in scored:
+            if capture_need(t, 0, ctx.friendly_inbound, ctx.enemy_inbound,
+                            ctx.planned_support, enemy_awareness) <= 0:
+                ctx.targeted.add(t.id)
+                if trace is not None:
+                    trace.append(f"  [#{src.id}->{t.id}]: skip, already covered by in-flight ships")
+            else:
+                uncovered.append((t, s, b))
+
+        top = uncovered[:TARGET_CHECK_LIMIT]
         if stage in ("mid", "late"):
             top = sorted(
                 top,
@@ -78,12 +88,6 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
 
         fired = False
         for target, score, bias_note in top:
-            if capture_need(target, 0, ctx.friendly_inbound, ctx.enemy_inbound,
-                            ctx.planned_support, enemy_awareness) <= 0:
-                ctx.targeted.add(target.id)
-                if trace is not None:
-                    trace.append(f"  [#{src.id}->{target.id}]: skip, already covered by in-flight ships")
-                continue
             option = capture_option(target, src, available, fi, ctx.enemy_inbound,
                                     ctx.planned_support, enemy_awareness, gs)
             if option is None:

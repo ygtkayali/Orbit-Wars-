@@ -8,7 +8,7 @@ from .analysis import (
     threat_info,
 )
 from .constants import *
-from .geometry import distance
+from .geometry import distance, intercept_travel_turns
 
 
 class SourceRole:
@@ -53,7 +53,7 @@ def _security_at(x, y, gs):
 
 
 def source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx=None):
-    req = view.required_garrison[src.id]
+    req = view.future_required_garrison[src.id]
     already = view.inbound_friendly[src.id]
     garrison_reserve = max(0.0, req - already)
     enemy_in = view.inbound_enemy[src.id]
@@ -89,9 +89,21 @@ def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
     if is_threatened:
         role = SourceRole.FRONT_DEFENDER if is_orbiting else SourceRole.LOCAL_DEFENDER
         if is_critical:
-            return SourceContext(src.id, role, (), 1.25,
+            _, gap_eta = view.future_gap[src.id]
+            attack_out = False
+            if gap_eta is not None:
+                for ep in gs.enemy_planets:
+                    tt = intercept_travel_turns(src.ships, src.x, src.y, ep.id,
+                                                gs.planet_by_id, gs.orbiting_planet_ids,
+                                                gs.angular_velocity)
+                    garrison_cost = ep.ships + ep.production * tt + 1
+                    if tt <= gap_eta and src.ships > garrison_cost and gap_eta - tt <= CRITICAL_FIRE_BUFFER and ep.production >= CRITICAL_ATTACK_MIN_PROD:
+                        attack_out = True
+                        break
+            priorities = ("attack",) if attack_out else ()
+            return SourceContext(src.id, role, priorities, 1.25,
                                  is_orbiting, True, is_exposed, True, security, net_threat,
-                                 f"critical net_threat={net_threat:.0f} req>{src.ships}+{already}")
+                                 f"critical {'evac-attack' if attack_out else 'tank'} net_threat={net_threat:.0f}")
         return SourceContext(src.id, role, ("attack", "expand", "reinforce"), 1.10,
                              is_orbiting, True, is_exposed, False, security, net_threat,
                              f"threatened net={net_threat:.0f} survivable")

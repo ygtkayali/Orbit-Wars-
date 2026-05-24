@@ -5,7 +5,7 @@ The planner is the only caller. Execution is a pure pass-through.
 import math
 
 from .constants import *
-from .geometry import aim_angle
+from .geometry import aim_angle, distance
 
 
 def orbital_buffer_mult(stage, angular_velocity):
@@ -13,6 +13,12 @@ def orbital_buffer_mult(stage, angular_velocity):
             "mid":   ORBITAL_BUFFER_MULT_MID}.get(stage, ORBITAL_BUFFER_MULT_LATE)
     av_scale = min(1.0, abs(angular_velocity) / ORBITAL_BUFFER_AV_REF)
     return 1.0 + (base - 1.0) * av_scale
+
+
+def neutral_dist_scale(src, target):
+    """Linear scale [0, 1] based on distance, capped at NEUTRAL_BUFFER_DIST_CAP."""
+    dist = distance(src.x, src.y, target.x, target.y)
+    return min(1.0, dist / NEUTRAL_BUFFER_DIST_CAP)
 
 
 def buffered_send(needed, src, target_id, gs, stage, cap):
@@ -30,9 +36,14 @@ def buffered_send(needed, src, target_id, gs, stage, cap):
     if needed <= 0:
         return needed
 
+    target = gs.planet_by_id.get(target_id)
+    is_neutral = target is not None and target.owner == -1
+    dist_scale = neutral_dist_scale(src, target) if is_neutral and target is not None else 1.0
+
     is_orbital = (target_id in gs.orbiting_planet_ids and gs.angular_velocity != 0.0)
     if is_orbital:
-        mult = orbital_buffer_mult(stage, gs.angular_velocity)
+        max_mult = orbital_buffer_mult(stage, gs.angular_velocity)
+        mult = 1.0 + (max_mult - 1.0) * dist_scale
         buffered = min(cap, math.ceil(needed * mult))
         if buffered > needed:
             angle = aim_angle(src.x, src.y, src.radius, target_id,
@@ -42,8 +53,8 @@ def buffered_send(needed, src, target_id, gs, stage, cap):
                 return buffered
         return needed
 
-    if stage == "early":
-        target = gs.planet_by_id.get(target_id)
-        if target is not None and target.production >= STATIC_BUFFER_PROD_THRESHOLD:
-            return min(cap, math.ceil(needed * STATIC_BUFFER_MULT_EARLY))
+    if stage == "early" and target is not None and target.production >= STATIC_BUFFER_PROD_THRESHOLD:
+        max_mult = STATIC_BUFFER_MULT_EARLY
+        mult = 1.0 + (max_mult - 1.0) * dist_scale
+        return min(cap, math.ceil(needed * mult))
     return needed

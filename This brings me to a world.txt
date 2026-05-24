@@ -7,7 +7,7 @@
   3. Can't survive, no allies can retake → Evacuate offensively. Send ships to attack an enemy planet behind their lines as a last resort. Sitting and dying accomplishes nothing if nobody
   can recapture.
 
-- check out simulation idea from new_agent.py and maybe apply it to target selection so its not dependent on target check too much. maybe replace ROI with simulaiton
+- Check out ROI part again remove if necessary. Extend the context metrics with cohesion, vulnerability etc. 
 
 -After finding a valid coop group (inside the valid.append path or as a post-filter), check: can any single source in the candidate pool accumulate enough ships to solo-capture within
   slowest_eta turns? For neutrals, needed = target.ships + 1 regardless of arrival time (no production growth). If source.available + source.production * slowest_eta >= needed, that source
@@ -16,3 +16,6 @@
   This goes in _coop_pass after getting selected, slowest_eta, since we need access to source production and committed state. The check is neutral-only — for enemies, waiting means the enemy
    produces too, so it's a race and coop is justified. 
    This would reduce coop max eta and min member send together. 
+
+  
+-think about adding exposure to future reserve function but it needs tuning crushed mid late game before.
