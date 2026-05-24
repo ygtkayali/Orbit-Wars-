@@ -25,7 +25,8 @@ def intents_to_moves(intents, gs, pending, trace=None):
             continue
         angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
                           gs.planet_by_id, gs.orbiting_planet_ids,
-                          gs.angular_velocity, send)
+                          gs.angular_velocity, send,
+                          gs.comet_groups, gs.comet_planet_ids)
         if angle is None:
             if trace is not None:
                 trace.append(

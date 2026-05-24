@@ -34,6 +34,7 @@ class GameState:
         self.turn             = get("step", 0)
         self.angular_velocity = get("angular_velocity", 0.0)
         self.comet_planet_ids = set(get("comet_planet_ids", []))
+        self.comet_groups     = get("comets", []) or []
 
         self.initial_planets      = [Planet(*p) for p in get("initial_planets", [])]
         self.initial_planet_by_id = {p.id: p for p in self.initial_planets}

@@ -48,6 +48,45 @@ def orbit_position(planet_id, planet_by_id, orbiting_planet_ids, angular_velocit
     return (SUN_X + orb_r * math.cos(theta), SUN_Y + orb_r * math.sin(theta))
 
 
+def predict_comet_position(planet_id, comets, turns):
+    for group in comets or []:
+        pids = group.get("planet_ids", [])
+        if planet_id not in pids:
+            continue
+        idx = pids.index(planet_id)
+        paths = group.get("paths", [])
+        path_index = group.get("path_index", 0)
+        if idx >= len(paths):
+            return None
+        path = paths[idx]
+        future_idx = path_index + int(turns)
+        if 0 <= future_idx < len(path):
+            return path[future_idx][0], path[future_idx][1]
+        return None
+    return None
+
+
+def comet_remaining_life(planet_id, comets):
+    for group in comets or []:
+        pids = group.get("planet_ids", [])
+        if planet_id not in pids:
+            continue
+        idx = pids.index(planet_id)
+        paths = group.get("paths", [])
+        path_index = group.get("path_index", 0)
+        if idx < len(paths):
+            return max(0, len(paths[idx]) - path_index)
+    return 0
+
+
+def predicted_position(planet_id, planet_by_id, orbiting_planet_ids, angular_velocity,
+                       turns_ahead, comet_groups=None, comet_planet_ids=None):
+    if comet_planet_ids is not None and planet_id in comet_planet_ids:
+        return predict_comet_position(planet_id, comet_groups, turns_ahead)
+    return orbit_position(planet_id, planet_by_id, orbiting_planet_ids,
+                          angular_velocity, turns_ahead)
+
+
 def crosses_sun(from_x, from_y, to_x, to_y) -> bool:
     dx, dy = to_x - from_x, to_y - from_y
     l2 = dx * dx + dy * dy
@@ -77,7 +116,8 @@ def swept_circle_hit(fleet_start, fleet_end, target_start, target_end, target_ra
 
 
 def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
-                   orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns):
+                   orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns,
+                   comet_groups=None, comet_planet_ids=None):
     target = planet_by_id[target_id]
     speed = fleet_speed(num_ships)
     dx = math.cos(angle)
@@ -90,23 +130,75 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
         fx += dx * speed
         fy += dy * speed
         new_fleet = (fx, fy)
-        target_start = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn - 1)
-        target_end   = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
+        target_start = predicted_position(
+            target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
+            turn - 1, comet_groups, comet_planet_ids,
+        )
+        target_end = predicted_position(
+            target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
+            turn, comet_groups, comet_planet_ids,
+        )
+        if target_start is None or target_end is None:
+            return None
         if swept_circle_hit(old_fleet, new_fleet, target_start, target_end, target.radius):
             return turn
         if crosses_sun(old_fleet[0], old_fleet[1], new_fleet[0], new_fleet[1]):
             return None
         for pid in obstacle_ids:
             obs = planet_by_id[pid]
-            obs_start = orbit_position(pid, planet_by_id, orbiting_planet_ids, angular_velocity, turn - 1)
-            obs_end   = orbit_position(pid, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
+            obs_start = predicted_position(
+                pid, planet_by_id, orbiting_planet_ids, angular_velocity,
+                turn - 1, comet_groups, comet_planet_ids,
+            )
+            obs_end = predicted_position(
+                pid, planet_by_id, orbiting_planet_ids, angular_velocity,
+                turn, comet_groups, comet_planet_ids,
+            )
+            if obs_start is None or obs_end is None:
+                continue
             if swept_circle_hit(old_fleet, new_fleet, obs_start, obs_end, obs.radius):
                 return None
     return None
 
 
+def _candidate_angles(base_angle, from_x, from_y, tx, ty, target_radius,
+                      allow_offsets=False):
+    yield base_angle
+    if not allow_offsets:
+        return
+    dist = distance(from_x, from_y, tx, ty)
+    if dist <= target_radius:
+        return
+    max_offset = max(0.0, math.asin(min(0.95, target_radius / dist)) * 0.9)
+    if max_offset <= 0.0:
+        return
+    for frac in (0.35, 0.65, 0.9):
+        offset = max_offset * frac
+        yield base_angle + offset
+        yield base_angle - offset
+
+
+def _valid_aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
+                     orbiting_planet_ids, angular_velocity, num_ships, tx, ty,
+                     max_turns, comet_groups=None, comet_planet_ids=None):
+    base_angle = angle_to(from_x, from_y, tx, ty)
+    target = planet_by_id[target_id]
+    for angle in _candidate_angles(
+        base_angle, from_x, from_y, tx, ty, target.radius,
+        allow_offsets=bool(comet_groups),
+    ):
+        if first_hit_turn(
+            from_x, from_y, source_radius, target_id, planet_by_id,
+            orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns,
+            comet_groups, comet_planet_ids,
+        ) is not None:
+            return angle
+    return None
+
+
 def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
-              orbiting_planet_ids, angular_velocity, num_ships):
+              orbiting_planet_ids, angular_velocity, num_ships,
+              comet_groups=None, comet_planet_ids=None):
     target = planet_by_id[target_id]
     speed = fleet_speed(num_ships)
     launch_offset = source_radius + LAUNCH_CLEARANCE
@@ -115,10 +207,19 @@ def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
     checked_turns = set()
     for _ in range(AIM_ITERATIONS):
         checked_turns.add(t)
-        tx, ty = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, t)
-        angle = angle_to(from_x, from_y, tx, ty)
-        if first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
-                          orbiting_planet_ids, angular_velocity, num_ships, angle, t + 2) is not None:
+        target_pos = predicted_position(
+            target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
+            t, comet_groups, comet_planet_ids,
+        )
+        if target_pos is None:
+            return None
+        tx, ty = target_pos
+        angle = _valid_aim_angle(
+            from_x, from_y, source_radius, target_id, planet_by_id,
+            orbiting_planet_ids, angular_velocity, num_ships, tx, ty, t + 2,
+            comet_groups, comet_planet_ids,
+        )
+        if angle is not None:
             return angle
         t_new = max(1, math.ceil(
             max(0.0, distance(from_x, from_y, tx, ty) - launch_offset - target.radius) / speed
@@ -133,10 +234,19 @@ def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
     for turn in range(start, stop):
         if turn in checked_turns:
             continue
-        tx, ty = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
-        angle = angle_to(from_x, from_y, tx, ty)
-        if first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
-                          orbiting_planet_ids, angular_velocity, num_ships, angle, turn + 2) is not None:
+        target_pos = predicted_position(
+            target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
+            turn, comet_groups, comet_planet_ids,
+        )
+        if target_pos is None:
+            continue
+        tx, ty = target_pos
+        angle = _valid_aim_angle(
+            from_x, from_y, source_radius, target_id, planet_by_id,
+            orbiting_planet_ids, angular_velocity, num_ships, tx, ty, turn + 2,
+            comet_groups, comet_planet_ids,
+        )
+        if angle is not None:
             return angle
 
     return None
