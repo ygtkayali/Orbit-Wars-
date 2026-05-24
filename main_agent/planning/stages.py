@@ -36,7 +36,7 @@ def plan_assignments(gs, view, pending, trace=None):
 def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
-    return source_first_assignments(gs, view, targets, RETENTION_EARLY, 1.0, "expand", 0.25,
+    return source_first_assignments(gs, view, targets, RETENTION_EARLY, 1.0, "expand", 1.0,
                                     pending, committed, trace=trace, source_contexts=source_contexts)
 
 
@@ -232,7 +232,7 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, RETENTION_MID, retention_mult,
-                                            "attack", 0.5, pending, committed, targeted, posture,
+                                            "attack", 1.0, pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
     return intents
 
