@@ -3,8 +3,12 @@
 -  TODO(known-bug): should project via t_far; system depends on undercount.
 -revisit with group-level buffer if orbitalcoop captures start failing — buffer the total needed once then        distribute across members capped at available.
 
--do something about the available empty actions when critical
-- reduce retention for early games or remove retention all together as base and only keep floors but check the calculations for that just using production level might not be enough. 
+-  1. Can survive → keep garrison, attack with surplus. Already works.
+  2. Can't survive, allies nearby can retake → Tank it. Die fighting, weaken the enemy's new garrison. This is what the current code does by accident (locking ships). It's actually correct
+  behavior for this case.
+  3. Can't survive, no allies can retake → Evacuate offensively. Send ships to attack an enemy planet behind their lines as a last resort. Sitting and dying accomplishes nothing if nobody
+  can recapture.
+
 
 -After finding a valid coop group (inside the valid.append path or as a post-filter), check: can any single source in the candidate pool accumulate enough ships to solo-capture within
   slowest_eta turns? For neutrals, needed = target.ships + 1 regardless of arrival time (no production growth). If source.available + source.production * slowest_eta >= needed, that source

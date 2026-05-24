@@ -191,8 +191,12 @@ def _inbound_fleet_waves(planet_id, fleets, planet_by_id, orbiting_planet_ids=No
             if t_near < 0.0:
                 if t_far <= 0.0:
                     continue                # orbit entirely behind the fleet
-                # fleet inside orbital shell — use current planet position
-                # TODO(known-bug): should project via t_far; system depends on undercount.
+                # fleet inside orbital shell — project to where the planet will be
+                # when the fleet's ray exits the orbital circle (t_far intercept).
+                eta   = t_far / fleet_speed(fleet.ships)
+                theta = math.atan2(target.y - SUN_Y, target.x - SUN_X) + angular_velocity * eta
+                to_tx = SUN_X + orb_r * math.cos(theta) - fleet.x
+                to_ty = SUN_Y + orb_r * math.sin(theta) - fleet.y
             else:
                 if t_near <= 0.0:
                     continue
