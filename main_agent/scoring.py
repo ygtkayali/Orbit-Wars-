@@ -1,5 +1,6 @@
 import math
 
+from .analysis import closing_threat_to
 from .constants import *
 from .geometry import distance, intercept_travel_turns
 from .sources import SourceRole
@@ -15,8 +16,10 @@ def score_target(target, src, available, gs, view, stage):
     dist_discount = math.exp(-travel_turns / halflife)
     owner_factor  = 1.5 if target.owner != -1 else 1.0
     enemy_pressure  = view.inbound_enemy_pressure[target.id]
-    src_exposure    = view.exposure.get(src.id, 0.0)
-    pressure_factor = 1.0 / (1.0 + INBOUND_THREAT_WEIGHT * enemy_pressure + EXPOSURE_WEIGHT * src_exposure)
+    pressure_factor = 1.0 / (1.0 + INBOUND_THREAT_WEIGHT * enemy_pressure)
+    closing = closing_threat_to(src, target, gs.planet_by_id, gs.orbiting_planet_ids,
+                                gs.angular_velocity) if target.owner != -1 else 0.0
+    closing_factor  = 1.0 + CLOSING_THREAT_WEIGHT * closing / (1.0 + closing)
     recently_launched = (target.owner != -1 and any(
         distance(f.x, f.y, target.x, target.y) < COUNTER_ATTACK_RADIUS
         for f in gs.enemy_fleets
@@ -25,10 +28,10 @@ def score_target(target, src, available, gs, view, stage):
 
     garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
     if stage == "early":
-        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor
         score = gross / max(1, garrison_cost)
     else:
-        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor
+        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor
         score = gross - garrison_cost
     return score
 

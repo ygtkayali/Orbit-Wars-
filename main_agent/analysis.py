@@ -171,6 +171,26 @@ def compute_exposure_pressure(planet, enemy_planets, planet_by_id,
     return total
 
 
+def closing_threat_to(src, target, planet_by_id, orbiting_planet_ids, angular_velocity,
+                      horizon=EXPOSURE_HORIZON):
+    """Closing threat contribution of one enemy planet toward src over the horizon."""
+    src_pos_now = orbit_position(src.id, planet_by_id, orbiting_planet_ids, angular_velocity, 0)
+    ep_pos_now  = orbit_position(target.id, planet_by_id, orbiting_planet_ids, angular_velocity, 0)
+    dist_now = distance(src_pos_now[0], src_pos_now[1], ep_pos_now[0], ep_pos_now[1])
+    min_dist, min_t, closing = dist_now, 0, False
+    for T in range(1, horizon + 1):
+        src_pos = orbit_position(src.id, planet_by_id, orbiting_planet_ids, angular_velocity, T)
+        ep_pos  = orbit_position(target.id, planet_by_id, orbiting_planet_ids, angular_velocity, T)
+        d = distance(src_pos[0], src_pos[1], ep_pos[0], ep_pos[1])
+        if d < min_dist:
+            min_dist, min_t, closing = d, T, True
+    if not closing or min_dist < 1.0:
+        return 0.0
+    strength = target.ships + target.production * min_t
+    tt = travel_time(strength, min_dist)
+    return strength / tt if tt > 0 else 0.0
+
+
 def planet_value(planet, turns_remaining):
     return planet.production ** PROD_VALUE_EXP * turns_remaining
 
