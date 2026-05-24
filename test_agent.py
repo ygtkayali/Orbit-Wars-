@@ -30,7 +30,7 @@ logging.disable(logging.INFO)
 from kaggle_environments import make
 
 NEW_AGENT        = "main.py"
-DEFAULT_BASELINE = "old_top_agent1v1.py"
+DEFAULT_BASELINE = "old_top_agent.py"
 FOUR_PLAYER_AGENTS = ["main.py", "orbit_1200.py", "example.py", "old_top_agent1v1.py"]
 DEFAULT_N        = 25
 SNAPSHOT_TURNS   = [15, 40, 100,200, 350]  # very early, opening end, early end, mid end

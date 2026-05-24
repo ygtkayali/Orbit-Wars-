@@ -30,10 +30,10 @@ def _ship_total(planets, fleets):
     return sum(p.ships for p in planets) + sum(f.ships for f in fleets)
 
 
-def _available_attack_ships(gs, view, retention_floor=RETENTION_LATE, retention_mult=1.0):
+def _available_attack_ships(gs, view):
     total = 0.0
     for planet in gs.my_planets:
-        reserve = source_reserve(planet, retention_floor, retention_mult, gs, view)
+        reserve = source_reserve(planet, gs, view)
         total += max(0.0, planet.ships - reserve)
     return total
 

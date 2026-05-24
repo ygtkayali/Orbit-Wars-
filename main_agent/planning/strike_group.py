@@ -7,8 +7,7 @@ from ..sources import source_reserve
 from .capture import capture_need, race_adjusted_garrison
 
 
-def _local_group_sources(target, gs, view, committed, retention_floor, retention_mult,
-                         source_contexts=None):
+def _local_group_sources(target, gs, view, committed, source_contexts=None):
     nearby = sorted(
         gs.my_planets,
         key=lambda p: distance(p.x, p.y, target.x, target.y),
@@ -26,7 +25,7 @@ def _local_group_sources(target, gs, view, committed, retention_floor, retention
         if crosses_sun(src.x, src.y, target.x, target.y):
             continue
         src_ctx = source_contexts.get(src.id) if source_contexts else None
-        reserve = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
+        reserve = source_reserve(src, gs, view, src_ctx)
         available = src.ships - committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -35,12 +34,11 @@ def _local_group_sources(target, gs, view, committed, retention_floor, retention
     return candidates
 
 
-def local_strike_group(target, gs, view, committed, retention_floor, retention_mult,
+def local_strike_group(target, gs, view, committed,
                        friendly_inbound, enemy_inbound, planned_support, enemy_awareness,
                        max_group_size=LOCAL_STRIKE_GROUP_SIZE,
                        source_contexts=None):
-    candidates = _local_group_sources(target, gs, view, committed, retention_floor, retention_mult,
-                                      source_contexts)
+    candidates = _local_group_sources(target, gs, view, committed, source_contexts)
     if len(candidates) < 2:
         return None, 0
 
@@ -108,10 +106,8 @@ def use_local_strike_group(target, gs, stage, posture=None):
         return 0
     if stage == "mid":
         if target.owner != -1 or target.production >= 3:
-            return 3
+            return LOCAL_STRIKE_GROUP_SIZE
         return 0
     if stage != "late":
         return 0
-    if posture is not None and posture.mode in ("finish", "press"):
-        return LOCAL_STRIKE_GROUP_SIZE
-    return 3
+    return LOCAL_STRIKE_GROUP_SIZE

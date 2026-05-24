@@ -2,7 +2,7 @@
   "phase": "implementation",
   "active_skill": "project-implementer",
   "gate_status": "approved",
-  "approved_scope": ["main_agent/analysis.py", "main_agent/tactical.py", "main_agent/scoring.py", "main_agent/sources.py", "main_agent/constants.py", "main_agent/geometry.py", "main_agent/planning/stages.py", "main_agent/planning/assignments.py", "main_agent/buffering.py"],
+  "approved_scope": ["main_agent/analysis.py", "main_agent/tactical.py", "main_agent/scoring.py", "main_agent/sources.py", "main_agent/constants.py", "main_agent/geometry.py", "main_agent/planning/stages.py", "main_agent/planning/assignments.py", "main_agent/buffering.py", "main_agent/planning/strike_group.py", "main_agent/posture.py", "main_agent/trace.py"],
   "verification_required": false,
   "verification_done": false,
   "state_set_at": "2026-05-24T15:00:00Z"

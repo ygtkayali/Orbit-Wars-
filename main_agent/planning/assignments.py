@@ -3,13 +3,14 @@ from ..geometry import aim_angle
 from ..posture import game_stage
 from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
-from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION
+import math
+from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION, COOP_BUFFER_MULT
 from .capture import capture_need, capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
 
 
-def source_first_assignments(gs, view, target_pool, retention_floor, retention_mult, priority,
+def source_first_assignments(gs, view, target_pool, retention_mult, priority,
                               enemy_awareness, pending, committed=None, targeted=None,
                               posture=None, trace=None, source_contexts=None):
     ctx = AssignmentContext.fresh(gs, view, target_pool, pending, committed, targeted)
@@ -21,18 +22,18 @@ def source_first_assignments(gs, view, target_pool, retention_floor, retention_m
             f"[{priority}] pool={len(target_pool)}"
             f" ({sum(1 for t in target_pool if t.owner == -1)} neutral,"
             f" {sum(1 for t in target_pool if t.owner != -1)} enemy)"
-            f" retention_floor={retention_floor} retention_mult={retention_mult:.2f}"
+            f" retention_mult={retention_mult:.2f}"
             f" enemy_awareness={enemy_awareness}"
         )
 
-    coop_needed = _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
+    coop_needed = _solo_pass(gs, view, target_pool, retention_mult, priority,
                              enemy_awareness, ctx, stage, finish_mode, trace, source_contexts)
-    _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+    _coop_pass(gs, view, coop_needed, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts)
     return ctx.intents
 
 
-def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority, enemy_awareness,
+def _solo_pass(gs, view, target_pool, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, trace, source_contexts):
     coop_needed = []
     seen_coop = set()
@@ -51,7 +52,7 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
             if trace is not None:
                 trace.append(f"  [#{src.id}]: skip {priority} (CRITICAL, no outgoing)")
             continue
-        reserve   = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
+        reserve   = source_reserve(src, gs, view, src_ctx)
         available = src.ships - ctx.committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
@@ -146,7 +147,7 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
     return coop_needed
 
 
-def _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority, enemy_awareness,
+def _coop_pass(gs, view, coop_needed, retention_mult, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts):
     for target in coop_needed:
         if target.id in ctx.targeted:
@@ -157,7 +158,7 @@ def _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority,
                 trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
             continue
         fi = {} if finish_mode else ctx.friendly_inbound
-        selected, slowest_eta = local_strike_group(target, gs, view, ctx.committed, retention_floor, retention_mult,
+        selected, slowest_eta = local_strike_group(target, gs, view, ctx.committed,
                                                     fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
                                                     max_group_size=group_cap,
                                                     source_contexts=source_contexts)
@@ -165,19 +166,22 @@ def _coop_pass(gs, view, coop_needed, retention_floor, retention_mult, priority,
             if trace is not None:
                 trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
             continue
-        # No per-member buffering: send exactly the allocation from
-        # local_strike_group. Per-member buffered_send inflates each wave
-        # independently (2-2.5x), compounding across members and blowing
-        # past reserves. TODO: revisit with group-level buffer if orbital
-        # coop captures start failing — buffer the total needed once, then
-        # distribute across members capped at available.
-        coop_eta = gs.turn + slowest_eta
+        # Buffer the group total once, distribute extra across members up to
+        # remaining capacity. Avoids per-member compounding.
+        extra = math.ceil(sum(s for _, s in selected) * (COOP_BUFFER_MULT - 1.0))
+        buffered = []
         for src_obj, ships in selected:
+            remaining = src_obj.ships - ctx.exec_committed.get(src_obj.id, 0) - ships
+            add = min(extra, max(0, remaining))
+            buffered.append((src_obj, ships + add))
+            extra -= add
+        coop_eta = gs.turn + slowest_eta
+        for src_obj, ships in buffered:
             ctx.intents.append(Intent(src_obj.id, target.id, ships, priority,
                                       group_id=target.id, eta=coop_eta))
             ctx.committed[src_obj.id] = ctx.committed.get(src_obj.id, 0) + ships
             ctx.exec_committed[src_obj.id] = ctx.exec_committed.get(src_obj.id, 0) + ships
-        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(s for _, s in selected)
+        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + sum(s for _, s in buffered)
         ctx.targeted.add(target.id)
         if trace is not None:
             trace.append(

@@ -195,9 +195,6 @@ def planet_value(planet, turns_remaining):
     return planet.production ** PROD_VALUE_EXP * turns_remaining
 
 
-def surplus_ships(planet, retention_floor):
-    return max(0, planet.ships - retention_floor)
-
 
 def _inbound_ships(planet_id, fleets, planet_by_id, orbiting_planet_ids=None, angular_velocity=0.0):
     return sum(

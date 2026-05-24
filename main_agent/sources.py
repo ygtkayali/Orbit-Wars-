@@ -25,7 +25,6 @@ class SourceContext:
     planet_id: int
     role: str
     allowed_priorities: tuple
-    reserve_mult: float
     is_orbiting: bool
     is_threatened: bool
     is_exposed: bool
@@ -52,24 +51,12 @@ def _security_at(x, y, gs):
     return ally_w / total if total > 1e-9 else 0.5
 
 
-def source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx=None):
+def source_reserve(src, gs, view, src_ctx=None):
     req = view.future_required_garrison[src.id]
     already = view.inbound_friendly[src.id]
     garrison_reserve = max(0.0, req - already)
     enemy_in = view.inbound_enemy[src.id]
-    garrison_reserve = max(garrison_reserve, max(0.0, enemy_in - already))
-    if gs.turn < OPENING_SAFE_END:
-        prod_factor = RETENTION_PROD_FACTOR_SAFE
-    elif gs.turn < OPENING_END:
-        prod_factor = RETENTION_PROD_FACTOR_OPENING
-    else:
-        prod_factor = RETENTION_PROD_FACTOR
-    local_mult = src_ctx.reserve_mult if src_ctx is not None else 1.0
-    base = max(
-        retention_floor * min(retention_mult, 1.0) * local_mult,
-        src.production * prod_factor * local_mult,
-    )
-    return max(base, garrison_reserve)
+    return max(garrison_reserve, max(0.0, enemy_in - already))
 
 
 def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
@@ -101,37 +88,34 @@ def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
                         attack_out = True
                         break
             priorities = ("attack",) if attack_out else ()
-            return SourceContext(src.id, role, priorities, 1.25,
+            return SourceContext(src.id, role, priorities,
                                  is_orbiting, True, is_exposed, True, security, net_threat,
                                  f"critical {'evac-attack' if attack_out else 'tank'} net_threat={net_threat:.0f}")
-        return SourceContext(src.id, role, ("attack", "expand", "reinforce"), 1.10,
+        return SourceContext(src.id, role, ("attack", "expand", "reinforce"),
                              is_orbiting, True, is_exposed, False, security, net_threat,
                              f"threatened net={net_threat:.0f} survivable")
     if is_exposed:
         return SourceContext(src.id, SourceRole.FRONT_DEFENDER,
-                             ("expand", "attack", "reinforce"), 1.15,
+                             ("expand", "attack", "reinforce"),
                              True, False, True, False, security, 0.0,
                              f"orbiting exposed security={security:.2f}")
     if (not is_orbiting) and any_exposed_orbiting and posture.mode not in ("finish", "press"):
         return SourceContext(src.id, SourceRole.SUPPORT,
-                             ("reinforce", "expand", "attack"), 1.05,
+                             ("reinforce", "expand", "attack"),
                              False, False, False, False, security, 0.0,
                              "safe back source near exposed orbiting front")
-    # Early expansion: only when we're not on the back foot. In defend posture
-    # even during early stage, fall through to the posture-aware default so we
-    # don't lock outgoing into ("expand", "attack") while losing.
     if stage == "early" and posture.mode != "defend":
         return SourceContext(src.id, SourceRole.EXPANDER,
-                             ("expand", "attack"), 1.0,
+                             ("expand", "attack"),
                              is_orbiting, False, False, False, security, 0.0,
                              "early expansion")
     if posture.mode in ("finish", "press"):
         role = SourceRole.FRONT_ATTACKER if is_orbiting else SourceRole.BALANCED
-        return SourceContext(src.id, role, ("attack", "expand"), 1.0,
+        return SourceContext(src.id, role, ("attack", "expand"),
                              is_orbiting, False, False, False, security, 0.0,
                              f"posture={posture.mode}")
     return SourceContext(src.id, SourceRole.BALANCED,
-                         ("attack", "expand", "reinforce"), 1.0,
+                         ("attack", "expand", "reinforce"),
                          is_orbiting, False, False, False, security, 0.0,
                          "default")
 

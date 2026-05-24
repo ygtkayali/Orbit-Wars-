@@ -1,7 +1,7 @@
 from ..constants import (
+    FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
-    RETENTION_EARLY, RETENTION_LATE, RETENTION_MID,
 )
 from ..geometry import distance, travel_time
 from ..posture import combat_posture, game_stage
@@ -36,12 +36,11 @@ def plan_assignments(gs, view, pending, trace=None):
 def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
-    return source_first_assignments(gs, view, targets, RETENTION_EARLY, 1.0, "expand", 1.0,
+    return source_first_assignments(gs, view, targets, 1.0, "expand", 1.0,
                                     pending, committed, trace=trace, source_contexts=source_contexts)
 
 
-def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=None,
-                  source_contexts=None):
+def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
     intents = []
     doomed = set()
     abandoned = set()
@@ -80,7 +79,7 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
                               key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
                 if needed <= 0: break
                 src_ctx = source_contexts.get(src.id) if source_contexts else None
-                reserve = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
+                reserve = source_reserve(src, gs, view, src_ctx)
                 available = src.ships - committed[src.id] - reserve
                 send = min(available, needed)
                 if send <= 0: continue
@@ -163,7 +162,7 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
                           key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
             if needed <= 0: break
             src_ctx = source_contexts.get(src.id) if source_contexts else None
-            reserve = source_reserve(src, retention_floor, retention_mult, gs, view, src_ctx)
+            reserve = source_reserve(src, gs, view, src_ctx)
             available = src.ships - committed[src.id] - reserve
             send = min(available, needed)
             if send <= 0: continue
@@ -223,30 +222,67 @@ def _defense_pass(gs, view, retention_floor, retention_mult, committed, trace=No
     return intents
 
 
+def _funnel_pass(gs, view, committed, source_contexts, posture, trace=None):
+    """Proactive support pass: backline SUPPORT planets push surplus ships
+    toward frontline FRONT_DEFENDER / LOCAL_DEFENDER planets."""
+    from ..sources import SourceRole
+    intents = []
+
+    receivers = [
+        p for p in gs.my_planets
+        if source_contexts.get(p.id) is not None
+        and source_contexts[p.id].role in (SourceRole.FRONT_DEFENDER, SourceRole.LOCAL_DEFENDER)
+        and not source_contexts[p.id].is_critical
+    ]
+    if not receivers:
+        return intents
+
+    for src in gs.my_planets:
+        src_ctx = source_contexts.get(src.id)
+        if src_ctx is None or src_ctx.role != SourceRole.SUPPORT:
+            continue
+        reserve = source_reserve(src, gs, view, src_ctx)
+        surplus = src.ships - committed.get(src.id, 0) - reserve
+        send = int(surplus * FUNNEL_SEND_FRAC)
+        if send < FUNNEL_MIN_SEND:
+            continue
+
+        nearest = min(receivers, key=lambda p: distance(src.x, src.y, p.x, p.y))
+        tt = travel_time(send, distance(src.x, src.y, nearest.x, nearest.y))
+        if tt > FUNNEL_MAX_ETA:
+            continue
+
+        intents.append(Intent(src.id, nearest.id, send, "reinforce"))
+        committed[src.id] = committed.get(src.id, 0) + send
+        if trace is not None:
+            trace.append(f"  [funnel #{src.id}->{nearest.id}]: PUSH {send} (surplus={surplus:.0f})")
+
+    return intents
+
+
 def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None):
-    retention_mult, enemy_only = posture.retention_mult, posture.enemy_only
+    enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents = _defense_pass(gs, view, RETENTION_MID, retention_mult,
-                            committed, trace, source_contexts)
+    intents = _defense_pass(gs, view, committed, trace, source_contexts)
+    if posture.mode != "defend":
+        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
-    intents.extend(source_first_assignments(gs, view, targets, RETENTION_MID, retention_mult,
+    intents.extend(source_first_assignments(gs, view, targets, posture.retention_mult,
                                             "attack", 1.0, pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
     return intents
 
 
 def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None):
-    retention_mult = posture.retention_mult
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents = _defense_pass(gs, view, RETENTION_LATE, retention_mult,
-                            committed, trace, source_contexts)
+    intents = _defense_pass(gs, view, committed, trace, source_contexts)
+    if posture.mode != "defend":
+        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
 
-    retention_floor = RETENTION_MID if posture.mode == "finish" else RETENTION_LATE
-    intents.extend(source_first_assignments(gs, view, gs.enemy_planets, retention_floor, retention_mult,
+    intents.extend(source_first_assignments(gs, view, gs.enemy_planets, posture.retention_mult,
                                             "attack", 1.0, pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
-
     return intents

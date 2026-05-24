@@ -9,7 +9,7 @@ def _trace_sources(source_contexts, trace):
         trace.append(
             f"  [source] #{ctx.planet_id}: role={ctx.role}"
             f" allowed={','.join(ctx.allowed_priorities) or '-'}"
-            f" reserve_mult={ctx.reserve_mult:.1f}"
+
             f" security={ctx.security:.2f}"
             f" orbiting={ctx.is_orbiting} exposed={ctx.is_exposed}"
             f" threatened={ctx.is_threatened} critical={ctx.is_critical}"

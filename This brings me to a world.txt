@@ -1,6 +1,3 @@
--revisit with group-level buffer if orbitalcoop captures start failing — buffer the total needed once then        distribute across members capped at available.
--imrove future gap so it looks at the distance between you and another planet so you are more cautious to attack. 
-- remove already inbound planets from the target check list so they can correctly evaluate targets. 
 -  1. Can survive → keep garrison, attack with surplus. Already works.
   2. Can't survive, allies nearby can retake → Tank it. Die fighting, weaken the enemy's new garrison. This is what the current code does by accident (locking ships). It's actually correct
   behavior for this case.
