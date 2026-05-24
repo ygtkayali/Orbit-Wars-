@@ -15,7 +15,8 @@ def score_target(target, src, available, gs, view, stage):
     dist_discount = math.exp(-travel_turns / halflife)
     owner_factor  = 1.5 if target.owner != -1 else 1.0
     enemy_pressure  = view.inbound_enemy[target.id]
-    pressure_factor = 1.0 / (1.0 + 0.05 * enemy_pressure)
+    src_exposure    = view.exposure.get(src.id, 0.0)
+    pressure_factor = 1.0 / (1.0 + INBOUND_THREAT_WEIGHT * enemy_pressure + EXPOSURE_WEIGHT * src_exposure)
     recently_launched = (target.owner != -1 and any(
         distance(f.x, f.y, target.x, target.y) < COUNTER_ATTACK_RADIUS
         for f in gs.enemy_fleets

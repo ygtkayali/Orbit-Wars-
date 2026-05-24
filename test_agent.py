@@ -109,10 +109,27 @@ def _load_agent(path, slot):
     return cached
 
 
+def _reset_pending_from_agent_fn(agent_fn):
+    globals_ = getattr(agent_fn, "__globals__", {}) if agent_fn is not None else {}
+    pending = globals_.get("_pending")
+    pending_cls = globals_.get("PendingFleets")
+    if pending_cls is not None:
+        globals_["_pending"] = pending_cls()
+        return True
+    elif hasattr(pending, "by_target"):
+        pending.by_target.clear()
+        return True
+    return False
+
+
 def _reset_agent_state(module):
     ledger = getattr(module, "_target_ledger", None)
     if hasattr(ledger, "clear"):
         ledger.clear()
+    agent_fn = getattr(module, "agent", None)
+    _reset_pending_from_agent_fn(agent_fn)
+    globals_ = getattr(agent_fn, "__globals__", {}) if agent_fn is not None else {}
+    _reset_pending_from_agent_fn(globals_.get("_agent"))
 
 
 def run_episode(agent_paths, seed, debug=False, turns=None):

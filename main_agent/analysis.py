@@ -1,7 +1,7 @@
 import math
 
 from .constants import *
-from .geometry import distance, fleet_speed, orbit_position
+from .geometry import distance, fleet_speed, orbit_position, travel_time
 
 
 def effective_garrison(planet, travel_turns):
@@ -126,6 +126,49 @@ def anticipated_threat_gap(planet, enemy_fleets, my_fleets, planet_by_id,
     return worst_gap, worst_eta
 
 
+def compute_exposure_pressure(planet, enemy_planets, planet_by_id,
+                              orbiting_planet_ids, angular_velocity,
+                              horizon=EXPOSURE_HORIZON):
+    """Sum of potential threat from enemy planets whose distance is closing.
+
+    For each enemy planet, projects positions over `horizon` turns and
+    checks if the distance is decreasing.  Closing enemies contribute
+    `(enemy_strength_at_closest / travel_time_at_closest) * EXPOSURE_WEIGHT`,
+    scaled so nearer + stronger enemies dominate.
+    """
+    total = 0.0
+    for ep in enemy_planets:
+        my_pos_now = orbit_position(planet.id, planet_by_id,
+                                    orbiting_planet_ids, angular_velocity, 0)
+        ep_pos_now = orbit_position(ep.id, planet_by_id,
+                                    orbiting_planet_ids, angular_velocity, 0)
+        dist_now = distance(my_pos_now[0], my_pos_now[1],
+                            ep_pos_now[0], ep_pos_now[1])
+
+        min_dist = dist_now
+        min_t = 0
+        closing = False
+        for T in range(1, horizon + 1):
+            my_pos = orbit_position(planet.id, planet_by_id,
+                                    orbiting_planet_ids, angular_velocity, T)
+            ep_pos = orbit_position(ep.id, planet_by_id,
+                                    orbiting_planet_ids, angular_velocity, T)
+            d = distance(my_pos[0], my_pos[1], ep_pos[0], ep_pos[1])
+            if d < min_dist:
+                min_dist = d
+                min_t = T
+                closing = True
+
+        if not closing or min_dist < 1.0:
+            continue
+
+        enemy_strength = ep.ships + ep.production * min_t
+        tt = travel_time(enemy_strength, min_dist)
+        if tt <= 0:
+            continue
+        total += EXPOSURE_WEIGHT * enemy_strength / tt
+
+    return total
 
 
 def planet_value(planet, turns_remaining):

@@ -101,21 +101,21 @@ def _solo_pass(gs, view, target_pool, retention_floor, retention_mult, priority,
                     )
                 continue
             needed, travel_turns = option
-            if aim_angle(src.x, src.y, src.radius, target.id,
-                         gs.planet_by_id, gs.orbiting_planet_ids,
-                         gs.angular_velocity, needed) is None:
-                if trace is not None:
-                    trace.append(
-                        f"  [#{src.id}->{target.id}]: aim_angle failed"
-                        f" (needed={needed}, score={score:.1f}{bias_note})"
-                    )
-                continue
             # Planner tracks two counters per source:
             #  - committed (+= needed): planning view, drives subsequent decisions.
             #  - exec_committed (+= send): execution view, caps the buffered send
             #    so it matches what the executor will actually have available.
             cap = src.ships - ctx.exec_committed.get(src.id, 0)
             send = buffered_send(needed, src, target.id, gs, stage, cap)
+            if aim_angle(src.x, src.y, src.radius, target.id,
+                         gs.planet_by_id, gs.orbiting_planet_ids,
+                         gs.angular_velocity, send) is None:
+                if trace is not None:
+                    trace.append(
+                        f"  [#{src.id}->{target.id}]: aim_angle failed"
+                        f" (needed={needed}, send={send}, score={score:.1f}{bias_note})"
+                    )
+                continue
             ctx.intents.append(Intent(src.id, target.id, send, priority,
                                       min_capture=int(needed),
                                       eta=gs.turn + travel_turns))

@@ -1,14 +1,13 @@
-- Full check on coop. I mean all of it and try to fix whatevers wrong this time
-- Check how to fix target check constant 2 is too low either a scoring bug which affects that
--  TODO(known-bug): should project via t_far; system depends on undercount.
 -revisit with group-level buffer if orbitalcoop captures start failing — buffer the total needed once then        distribute across members capped at available.
-
+-imrove future gap so it looks at the distance between you and another planet so you are more cautious to attack. 
+- remove already inbound planets from the target check list so they can correctly evaluate targets. 
 -  1. Can survive → keep garrison, attack with surplus. Already works.
   2. Can't survive, allies nearby can retake → Tank it. Die fighting, weaken the enemy's new garrison. This is what the current code does by accident (locking ships). It's actually correct
   behavior for this case.
   3. Can't survive, no allies can retake → Evacuate offensively. Send ships to attack an enemy planet behind their lines as a last resort. Sitting and dying accomplishes nothing if nobody
   can recapture.
 
+- check out simulation idea from new_agent.py and maybe apply it to target selection so its not dependent on target check too much. maybe replace ROI with simulaiton
 
 -After finding a valid coop group (inside the valid.append path or as a post-filter), check: can any single source in the candidate pool accumulate enough ships to solo-capture within
   slowest_eta turns? For neutrals, needed = target.ships + 1 regardless of arrival time (no production growth). If source.available + source.production * slowest_eta >= needed, that source
