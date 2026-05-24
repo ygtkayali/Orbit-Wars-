@@ -1,7 +1,6 @@
 - Full check on coop. I mean all of it and try to fix whatevers wrong this time
 - Check how to fix target check constant 2 is too low either a scoring bug which affects that
 -  TODO(known-bug): should project via t_far; system depends on undercount.
-- there is a bug somewhere in the planning, execution area maybe in just coop where when sending ships it doens't look at avaliable and sends from direct ships no retention. 
 -revisit with group-level buffer if orbitalcoop captures start failing — buffer the total needed once then        distribute across members capped at available.
 
 -do something about the available empty actions when critical

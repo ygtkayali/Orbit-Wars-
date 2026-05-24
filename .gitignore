@@ -2,3 +2,4 @@ __pycache__
 Replays/
 Reports/
 trace*.txt
+main_agent/__pycache__/
