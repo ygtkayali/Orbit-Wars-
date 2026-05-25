@@ -4,3 +4,6 @@ Replays
 Reports
 trace*.txt
 main_agent/__pycache__
+tools/tuning_results/*
+tools/tuning_data
+tools/tuning_proposals

@@ -3,6 +3,8 @@
 
 This does not replace validation in the Orbit Wars harness. It ranks candidates
 to spend fewer expensive harness runs on weak constant combinations.
+
+Example: python3 tools/train_tuning_surrogate.py --input tools/tuning_data/capture_buffering.jsonl --batch capture_buffering --model auto --proposals 2000 --top-k 20 --output-dir tools/tuning_proposals/capture_buffering_latest --evaluate-top --evaluate-split validation --evaluate-workers 4
 """
 
 import argparse
@@ -262,23 +264,61 @@ def _rank_proposals(model, feature_names, proposals, risk_weight):
     return ranked
 
 
-def _write_outputs(args, payload):
+def _output_dir(args):
     output_dir = Path(args.output_dir)
     if not output_dir.is_absolute():
         output_dir = REPO_ROOT / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
 
-    summary_path = output_dir / "summary.json"
-    with open(summary_path, "w", encoding="utf-8") as handle:
+
+def _write_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
 
+
+def _write_outputs(args, payload):
+    output_dir = _output_dir(args)
+    summary_path = output_dir / "summary.json"
+    _write_json(summary_path, payload)
+
     for idx, proposal in enumerate(payload["top_proposals"], 1):
         path = output_dir / f"proposal_{idx:03d}.json"
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"overrides": proposal["overrides"]}, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        _write_json(path, {"overrides": proposal["overrides"]})
     return summary_path
+
+
+def _evaluate_top_proposal(args, top_proposal):
+    print(
+        f"evaluating top proposal on split={args.evaluate_split} "
+        f"baseline={args.evaluate_baseline}"
+    )
+    metrics = tune_constants.evaluate_overrides(
+        top_proposal["overrides"],
+        tune_constants.SEED_SPLITS[args.evaluate_split],
+        args.evaluate_baseline,
+        workers=args.evaluate_workers,
+        turns=args.evaluate_turns,
+    )
+    payload = {
+        "method": "surrogate_top_evaluate",
+        "split": args.evaluate_split,
+        "baseline": args.evaluate_baseline,
+        "turns": args.evaluate_turns,
+        "proposal_rank": 1,
+        "proposal": top_proposal,
+        "metrics": metrics,
+    }
+    if args.evaluate_output:
+        output_path = Path(args.evaluate_output)
+        if not output_path.is_absolute():
+            output_path = REPO_ROOT / output_path
+    else:
+        output_path = _output_dir(args) / f"evaluation_top_001_{args.evaluate_split}.json"
+    _write_json(output_path, payload)
+    return output_path, payload
 
 
 def train_and_propose(args):
@@ -329,6 +369,17 @@ def train_and_propose(args):
             reverse=True,
         )[:args.top_k],
     }
+
+    if args.evaluate_top:
+        evaluation_path, evaluation_payload = _evaluate_top_proposal(args, top[0])
+        payload["top_evaluation"] = {
+            "path": str(evaluation_path),
+            "split": args.evaluate_split,
+            "baseline": args.evaluate_baseline,
+            "turns": args.evaluate_turns,
+            "metrics": evaluation_payload["metrics"],
+        }
+
     summary_path = _write_outputs(args, payload)
 
     print(f"model={actual_model} candidates={len(records)} rows={len(rows)}")
@@ -336,6 +387,8 @@ def train_and_propose(args):
     if test_eval:
         print(f"test_mae={_fmt_metric(test_eval['mae'])} test_rank_corr={_fmt_metric(test_eval['rank_corr'])}")
     print(f"wrote {summary_path}")
+    if args.evaluate_top:
+        print(f"wrote {payload['top_evaluation']['path']}")
     print("top proposals:")
     for idx, proposal in enumerate(top[: min(5, len(top))], 1):
         uncertainty = proposal["uncertainty"]
@@ -362,6 +415,12 @@ def main():
     parser.add_argument("--risk-weight", type=float, default=0.25)
     parser.add_argument("--random-seed", type=int, default=1729)
     parser.add_argument("--output-dir", default="tools/tuning_proposals/latest")
+    parser.add_argument("--evaluate-top", action="store_true", help="Evaluate proposal_001 after training")
+    parser.add_argument("--evaluate-split", choices=sorted(tune_constants.SEED_SPLITS), default="validation")
+    parser.add_argument("--evaluate-baseline", default=tune_constants.DEFAULT_BASELINE)
+    parser.add_argument("--evaluate-workers", type=int, default=None)
+    parser.add_argument("--evaluate-turns", type=int, default=None)
+    parser.add_argument("--evaluate-output", help="Evaluation JSON path; defaults inside --output-dir")
     args = parser.parse_args()
 
     if args.proposals < 1:

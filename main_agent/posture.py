@@ -7,7 +7,6 @@ from .sources import source_reserve
 @dataclass
 class Posture:
     mode: str
-    retention_mult: float
     enemy_only: bool
     prod_share: float
     ship_share: float
@@ -81,7 +80,7 @@ def _battle_royale_posture(gs, view, prod_share, ship_share, available_ratio, ad
 
     my_total = getattr(gs, "my_total", 0)
     if my_total >= weakest_strength * BR_FINISH_WEAKEST_RATIO:
-        return Posture("finish", 0.55, True,
+        return Posture("finish", True,
                        prod_share, ship_share, available_ratio, advantage)
 
     weakest_prod = getattr(gs, "owner_production", {}).get(weakest, 0)
@@ -90,7 +89,7 @@ def _battle_royale_posture(gs, view, prod_share, ship_share, available_ratio, ad
         my_total >= weakest_strength * BR_PRESS_WEAKEST_RATIO
         and my_prod >= weakest_prod
     ):
-        return Posture("press", 0.8, False,
+        return Posture("press", False,
                        prod_share, ship_share, available_ratio, advantage)
 
     return None
@@ -108,14 +107,14 @@ def combat_posture(gs, view):
         ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
     )
     if winning or advantage >= FINISH_ADVANTAGE_SCORE:
-        return Posture("finish", 0.45, True,  prod_share, ship_share, available_ratio, advantage)
+        return Posture("finish", True,  prod_share, ship_share, available_ratio, advantage)
     if advantage >= PRESS_ADVANTAGE_SCORE:
-        return Posture("press",  0.7,  False, prod_share, ship_share, available_ratio, advantage)
+        return Posture("press",  False, prod_share, ship_share, available_ratio, advantage)
     if game_stage(gs) == "early" and not defensive_pressure(gs, view):
-        return Posture("balanced", 1.0, False, prod_share, ship_share, available_ratio, advantage)
+        return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
     if advantage <= DEFEND_ADVANTAGE_SCORE:
-        return Posture("defend", 1.5,  True,  prod_share, ship_share, available_ratio, advantage)
-    return Posture("balanced",   1.0,  False, prod_share, ship_share, available_ratio, advantage)
+        return Posture("defend", True,  prod_share, ship_share, available_ratio, advantage)
+    return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
 
 
 def defensive_pressure(gs, view):

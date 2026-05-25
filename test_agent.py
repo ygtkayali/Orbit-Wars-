@@ -204,6 +204,16 @@ def _fmt_reward(r):
     return "+1" if r > 0 else ("-1" if r < 0 else " 0")
 
 
+def _outcome_for_reward(r):
+    if r is None:
+        return "D"
+    return "W" if r > 0 else ("L" if r < 0 else "D")
+
+
+def _has_error_status(data):
+    return any(status == "ERROR" for status in data.get("statuses", ()))
+
+
 def _print_row(seed, side, data):
     label = f"seed={seed:4d}  {side:<8}"
     if data.get("error"):
@@ -336,12 +346,12 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
         data = future.result()
         _print_row(seed, side_label, data)
 
-        if data.get("error"):
+        if data.get("error") or _has_error_status(data):
             errors += 1
             continue
 
         r = data["rewards"][new_idx]
-        outcome = "W" if r > 0 else ("L" if r < 0 else "D")
+        outcome = _outcome_for_reward(r)
         if outcome == "W":   wins   += 1
         elif outcome == "L": losses += 1
         else:                draws  += 1

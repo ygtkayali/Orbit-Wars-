@@ -12,6 +12,7 @@ import math
 import os
 import random
 import sys
+import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -38,9 +39,6 @@ SEED_SPLITS = {
 }
 
 INTEGER_CONSTANTS = {
-    "RETENTION_EARLY",
-    "RETENTION_MID",
-    "RETENTION_LATE",
     "EARLY_END",
     "MID_END",
     "OPENING_SAFE_END",
@@ -72,17 +70,11 @@ INTEGER_CONSTANTS = {
 }
 
 MIN_VALUES = {
-    "RETENTION_EARLY": 0,
-    "RETENTION_MID": 0,
-    "RETENTION_LATE": 0,
     "OPENING_SAFE_END": 1,
     "OPENING_END": 5,
     "EARLY_END": 30,
     "MID_END": 150,
     "MAX_INBOUND_ETA": 10,
-    "RETENTION_PROD_FACTOR_SAFE": 0.0,
-    "RETENTION_PROD_FACTOR_OPENING": 0.0,
-    "RETENTION_PROD_FACTOR": 0.0,
     "HOLD_HALFLIFE": 1.0,
     "HOLD_HALFLIFE_EARLY": 1.0,
     "ORBITAL_BUFFER_AV_REF": 0.001,
@@ -169,18 +161,102 @@ def _clear_agent_modules():
             sys.modules.pop(module_name, None)
 
 
-def _run_job(job):
-    seed, new_is_p1, overrides, baseline, debug, turns = job
+def _is_new_agent_path(path):
+    try:
+        return Path(path).resolve() == (REPO_ROOT / NEW_AGENT).resolve()
+    except OSError:
+        return path == NEW_AGENT
+
+
+def _set_override_env(overrides):
     if overrides:
         os.environ["ORBIT_WARS_CONSTANT_OVERRIDES"] = json.dumps(overrides, sort_keys=True)
     else:
         os.environ.pop("ORBIT_WARS_CONSTANT_OVERRIDES", None)
+
+
+def run_episode_with_overrides(agent_paths, seed, overrides, debug=False, turns=None):
+    """Run one episode with overrides scoped to NEW_AGENT only."""
+    old_env = os.environ.get("ORBIT_WARS_CONSTANT_OVERRIDES")
+    try:
+        num_players = len(agent_paths)
+        modules = []
+        agents = []
+        for slot, path in enumerate(agent_paths):
+            if _is_new_agent_path(path):
+                _set_override_env(overrides)
+            else:
+                os.environ.pop("ORBIT_WARS_CONSTANT_OVERRIDES", None)
+            module, agent_fn = test_agent._load_agent(path, slot)
+            modules.append(module)
+            agents.append(agent_fn)
+        os.environ.pop("ORBIT_WARS_CONSTANT_OVERRIDES", None)
+
+        for module in modules:
+            test_agent._reset_agent_state(module)
+
+        configuration = {"seed": seed}
+        if turns is not None:
+            configuration["episodeSteps"] = turns
+
+        env = test_agent.make("orbit_wars", configuration=configuration, debug=debug)
+        env.run(agents)
+        all_steps = env.steps
+        final = all_steps[-1]
+        game_len = len(all_steps) - 1
+
+        rewards = [s.reward for s in final]
+        statuses = [s.status for s in final]
+
+        p0_final = final[0]
+        ships = [test_agent._ships(p0_final, i) for i in range(num_players)]
+        planets = [test_agent._planets(p0_final, i) for i in range(num_players)]
+        prods = [test_agent._production(p0_final, i) for i in range(num_players)]
+
+        snapshots = {}
+        for turn in SNAPSHOT_TURNS:
+            snap = all_steps[min(turn, game_len)][0]
+            snapshots[turn] = {
+                "ships": [test_agent._ships(snap, i) for i in range(num_players)],
+                "planets": [test_agent._planets(snap, i) for i in range(num_players)],
+                "production": [test_agent._production(snap, i) for i in range(num_players)],
+            }
+
+        accumulated = sum(
+            test_agent._ships(all_steps[t][0], 0) - test_agent._avg([
+                test_agent._ships(all_steps[t][0], i) for i in range(1, num_players)
+            ])
+            for t in range(len(all_steps))
+        )
+
+        return dict(
+            rewards=rewards,
+            statuses=statuses,
+            ships=ships,
+            planets=planets,
+            production=prods,
+            game_len=game_len,
+            snapshots=snapshots,
+            accumulated=accumulated,
+            error=None,
+        )
+    except Exception:
+        return dict(error=traceback.format_exc())
+    finally:
+        if old_env is None:
+            os.environ.pop("ORBIT_WARS_CONSTANT_OVERRIDES", None)
+        else:
+            os.environ["ORBIT_WARS_CONSTANT_OVERRIDES"] = old_env
+
+
+def _run_job(job):
+    seed, new_is_p1, overrides, baseline, debug, turns = job
     _clear_agent_modules()
 
     agents = [baseline, NEW_AGENT] if new_is_p1 else [NEW_AGENT, baseline]
     new_idx = 1 if new_is_p1 else 0
     opp_idx = 1 - new_idx
-    data = run_episode(agents, seed, debug=debug, turns=turns)
+    data = run_episode_with_overrides(agents, seed, overrides, debug=debug, turns=turns)
     return seed, new_idx, opp_idx, data
 
 

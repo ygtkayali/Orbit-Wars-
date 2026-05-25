@@ -218,23 +218,51 @@ def _build_row(job, data, metadata):
     }
 
 
-def _run_dataset_job(job_and_metadata):
-    job, metadata = job_and_metadata
-    (
-        _run_id,
-        _batch_label,
-        _split,
-        _candidate_id,
-        overrides,
-        seed,
-        new_is_p1,
-        baseline,
-        turns,
-    ) = job
-    _, _, _, data = tune_constants._run_job(
-        (seed, new_is_p1, overrides, baseline, False, turns)
-    )
-    return _build_row(job, data, metadata)
+def _run_candidate_jobs(candidate_and_metadata):
+    candidate_jobs, metadata = candidate_and_metadata
+    if not candidate_jobs:
+        return []
+
+    first_job = candidate_jobs[0]
+    overrides = first_job[4]
+    tune_constants._clear_agent_modules()
+
+    rows = []
+    for job in candidate_jobs:
+        (
+            _run_id,
+            _batch_label,
+            _split,
+            _candidate_id,
+            _overrides,
+            seed,
+            new_is_p1,
+            baseline,
+            turns,
+        ) = job
+        agents = [baseline, NEW_AGENT] if new_is_p1 else [NEW_AGENT, baseline]
+        data = tune_constants.run_episode_with_overrides(
+            agents, seed, overrides, debug=False, turns=turns
+        )
+        rows.append(_build_row(job, data, metadata))
+    return rows
+
+
+def _candidate_task_groups(jobs, games_per_task):
+    groups = {}
+    order = []
+    for job in jobs:
+        candidate_id = job[3]
+        if candidate_id not in groups:
+            groups[candidate_id] = []
+            order.append(candidate_id)
+        groups[candidate_id].append(job)
+    task_groups = []
+    for candidate_id in order:
+        candidate_jobs = groups[candidate_id]
+        for start in range(0, len(candidate_jobs), games_per_task):
+            task_groups.append(candidate_jobs[start:start + games_per_task])
+    return task_groups
 
 
 def _candidate_overrides(args):
@@ -315,19 +343,28 @@ def generate_dataset(args):
         return
 
     workers = args.workers or min(len(jobs), os.cpu_count() or 4) or 1
+    task_groups = _candidate_task_groups(jobs, args.chunk_size)
+    print(
+        f"starting candidate-level generation: rows={len(jobs)} "
+        f"candidates={len(set(job[3] for job in jobs))} "
+        f"tasks={len(task_groups)} games_per_task={args.chunk_size} "
+        f"workers={workers} output={output}",
+        flush=True,
+    )
     written = 0
     with open(output, "a", encoding="utf-8") as handle:
         with ProcessPoolExecutor(max_workers=workers) as executor:
             futures = [
-                executor.submit(_run_dataset_job, (job, metadata))
-                for job in jobs
+                executor.submit(_run_candidate_jobs, (candidate_jobs, metadata))
+                for candidate_jobs in task_groups
             ]
             for future in as_completed(futures):
-                row = future.result()
-                handle.write(json.dumps(row, sort_keys=True) + "\n")
+                rows = future.result()
+                for row in rows:
+                    handle.write(json.dumps(row, sort_keys=True) + "\n")
                 handle.flush()
-                written += 1
-                if written % args.progress_every == 0 or written == len(jobs):
+                written += len(rows)
+                if written % args.progress_every == 0 or written >= len(jobs):
                     print(f"wrote {written}/{len(jobs)} rows -> {output}")
 
     print(f"done: wrote={written} skipped_existing={skipped} output={output}")
@@ -345,6 +382,7 @@ def main():
     parser.add_argument("--output", help="JSONL output path; defaults to tools/tuning_data/<batch>.jsonl")
     parser.add_argument("--include-current", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--include-overrides", action="append", help="JSON override file to include; repeatable")
+    parser.add_argument("--chunk-size", type=int, default=10, help="Games per worker task within each candidate")
     parser.add_argument("--progress-every", type=int, default=10)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -353,6 +391,8 @@ def main():
         raise SystemExit("--candidates must be >= 0")
     if args.progress_every < 1:
         raise SystemExit("--progress-every must be >= 1")
+    if args.chunk_size < 1:
+        raise SystemExit("--chunk-size must be >= 1")
 
     generate_dataset(args)
 

@@ -20,7 +20,7 @@ def plan_assignments(gs, view, pending, trace=None):
     if trace is not None:
         trace.append(
             f"[plan] turn={gs.turn} stage={stage} posture={posture.mode}"
-            f" retention_mult={posture.retention_mult:.2f} enemy_only={posture.enemy_only}"
+            f" enemy_only={posture.enemy_only}"
             f" advantage={posture.advantage:.2f} prod_share={posture.prod_share:.2f}"
             f" ship_share={posture.ship_share:.2f} available_ratio={posture.available_ratio:.2f}"
             f" my={len(gs.my_planets)}p enemy={len(gs.enemy_planets)}p"
@@ -36,7 +36,7 @@ def plan_assignments(gs, view, pending, trace=None):
 def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targets = gs.neutral_planets + gs.enemy_planets
-    return source_first_assignments(gs, view, targets, 1.0, "expand", 1.0,
+    return source_first_assignments(gs, view, targets, "expand", 1.0,
                                     pending, committed, trace=trace, source_contexts=source_contexts)
 
 
@@ -269,8 +269,8 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
-    intents.extend(source_first_assignments(gs, view, targets, posture.retention_mult,
-                                            "attack", 1.0, pending, committed, targeted, posture,
+    intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
+                                            pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
     return intents
 
@@ -282,7 +282,7 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     if posture.mode != "defend":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
 
-    intents.extend(source_first_assignments(gs, view, gs.enemy_planets, posture.retention_mult,
-                                            "attack", 1.0, pending, committed, targeted, posture,
+    intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
+                                            pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
     return intents

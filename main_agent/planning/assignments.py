@@ -10,8 +10,8 @@ from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
 
 
-def source_first_assignments(gs, view, target_pool, retention_mult, priority,
-                              enemy_awareness, pending, committed=None, targeted=None,
+def source_first_assignments(gs, view, target_pool, priority, enemy_awareness,
+                              pending, committed=None, targeted=None,
                               posture=None, trace=None, source_contexts=None):
     ctx = AssignmentContext.fresh(gs, view, target_pool, pending, committed, targeted)
     stage       = game_stage(gs)
@@ -22,18 +22,17 @@ def source_first_assignments(gs, view, target_pool, retention_mult, priority,
             f"[{priority}] pool={len(target_pool)}"
             f" ({sum(1 for t in target_pool if t.owner == -1)} neutral,"
             f" {sum(1 for t in target_pool if t.owner != -1)} enemy)"
-            f" retention_mult={retention_mult:.2f}"
             f" enemy_awareness={enemy_awareness}"
         )
 
-    coop_needed = _solo_pass(gs, view, target_pool, retention_mult, priority,
+    coop_needed = _solo_pass(gs, view, target_pool, priority,
                              enemy_awareness, ctx, stage, finish_mode, trace, source_contexts)
-    _coop_pass(gs, view, coop_needed, retention_mult, priority, enemy_awareness,
+    _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts)
     return ctx.intents
 
 
-def _solo_pass(gs, view, target_pool, retention_mult, priority, enemy_awareness,
+def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
                ctx, stage, finish_mode, trace, source_contexts):
     coop_needed = []
     seen_coop = set()
@@ -147,7 +146,7 @@ def _solo_pass(gs, view, target_pool, retention_mult, priority, enemy_awareness,
     return coop_needed
 
 
-def _coop_pass(gs, view, coop_needed, retention_mult, priority, enemy_awareness,
+def _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts):
     for target in coop_needed:
         if target.id in ctx.targeted:
