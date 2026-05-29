@@ -33,8 +33,8 @@ import test_agent
 
 SEED_SPLITS = {
     "smoke": tuple(range(0, 5)),
-    "tune": tuple(range(1000, 1025)),
-    "validation": tuple(range(2000, 2050)),
+    "tune": tuple(range(1000, 1500)),
+    "validation": tuple(range(2000, 2250)),
     "holdout": tuple(range(3000, 3075)),
 }
 

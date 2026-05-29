@@ -1,4 +1,6 @@
 __pycache__/
+main_agent/__pycache__
+main_agent/planning/__pycache__
 *.py[cod]
 Replays
 Reports
@@ -7,3 +9,4 @@ main_agent/__pycache__
 tools/tuning_results/*
 tools/tuning_data
 tools/tuning_proposals
+failed_ml_rl

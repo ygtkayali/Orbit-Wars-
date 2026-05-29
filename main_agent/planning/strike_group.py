@@ -101,7 +101,7 @@ def local_strike_group(target, gs, view, committed,
 
 def use_local_strike_group(target, gs, stage, posture=None):
     if stage == "early":
-        if target.owner == -1 and target.production >= 2:
+        if target.owner != -1 or target.production >= 2:
             return 3
         return 0
     if stage == "mid":

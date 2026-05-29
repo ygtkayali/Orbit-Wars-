@@ -6,6 +6,10 @@
 
 - Check out ROI part again remove if necessary. Extend the context metrics with cohesion, vulnerability etc. 
 
+- separate the scoring concern related to threat etc. scoring should focus on greedy profit/return and we apply evaluation on that? 
+
+- Add combined score to is critical currently only inbound logic. Also maybe add danger zone to exposure directly as a hard gate. 
+
 -After finding a valid coop group (inside the valid.append path or as a post-filter), check: can any single source in the candidate pool accumulate enough ships to solo-capture within
   slowest_eta turns? For neutrals, needed = target.ships + 1 regardless of arrival time (no production growth). If source.available + source.production * slowest_eta >= needed, that source
   will handle it on a future turn — skip the coop.

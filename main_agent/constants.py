@@ -60,6 +60,9 @@ FUNNEL_MAX_ETA          = 20
 INBOUND_THREAT_WEIGHT   = 0.05
 EXPOSURE_WEIGHT         = 0.3
 CLOSING_THREAT_WEIGHT   = 0.35
+TARGET_SECURITY_SLOPE   = 0.6
+TARGET_SECURITY_MIN     = 0.4
+DANGER_ZONE_RADIUS      = 10
 CRITICAL_FIRE_BUFFER            = 2
 CRITICAL_ATTACK_MIN_PROD        = 3
 MIN_SHIPS_REINFORCE             = 10
@@ -70,6 +73,7 @@ NEUTRAL_BUFFER_MIN_MULT         = 1.3
 TARGET_CHECK_LIMIT        = 2
 COUNTER_ATTACK_RADIUS     = 24  # fleet within this distance of an enemy planet likely just launched
 COUNTER_ATTACK_FACTOR     = 1.3  # score multiplier for recently-depleted enemy planets
+SMOTHER_COST_DISCOUNT     = 0.5  # garrison-cost multiplier (<1) for enemy planets within DANGER_ZONE_RADIUS of my territory — smother cheap backline footholds
 
 # Four-player / battle royale posture and score modifiers.
 BR_POSTURE_MIN_TURN = 80
@@ -152,6 +156,8 @@ TUNING_BATCHES = {
         "CRITICAL_FIRE_BUFFER",
         "CRITICAL_ATTACK_MIN_PROD",
         "MIN_SHIPS_REINFORCE",
+        "TARGET_SECURITY_SLOPE",
+        "TARGET_SECURITY_MIN",
     ),
     "reinforcement_funnel": (
         "FUNNEL_SEND_FRAC",
@@ -166,6 +172,7 @@ TUNING_BATCHES = {
         "TARGET_CHECK_LIMIT",
         "COUNTER_ATTACK_RADIUS",
         "COUNTER_ATTACK_FACTOR",
+        "SMOTHER_COST_DISCOUNT",
     ),
     "battle_royale": (
         "BR_POSTURE_MIN_TURN",

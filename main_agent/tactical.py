@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from .analysis import (
     _required_garrison,
     anticipated_threat_gap,
+    compute_danger_zone_strength,
     compute_exposure_pressure,
     inbound_enemy_pressure,
     inbound_enemy_ships,
@@ -18,7 +19,8 @@ from .analysis import (
     inbound_owner_waves,
     threat_info,
 )
-from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, EXPOSURE_HORIZON, FUTURE_THREAT_HORIZON
+from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, DANGER_ZONE_RADIUS, EXPOSURE_HORIZON, FUTURE_THREAT_HORIZON
+from .geometry import distance
 from .sources import _security_at
 
 
@@ -45,6 +47,8 @@ class TacticalView:
     security:                 dict   # planet_id -> ally share in [0,1], my_planets only
     target_security:   dict   # planet_id -> ally share in [0,1], ALL planets
     enemy_battles:     dict   # planet_id -> EnemyBattleOpportunity
+    exposure_danger_zone: dict   # planet_id -> float, my_planets only — enemy ship strength within DANGER_ZONE_RADIUS
+    in_my_danger_zone: dict   # enemy planet_id -> bool — enemy planet sitting within DANGER_ZONE_RADIUS of any of my planets
 
     @classmethod
     def from_gamestate(cls, gs):
@@ -95,8 +99,23 @@ class TacticalView:
         security = {p.id: _security_at(p.x, p.y, gs) for p in gs.my_planets}
         target_security = {p.id: _security_at(p.x, p.y, gs) for p in gs.planets}
         enemy_battles = _enemy_battle_opportunities(gs)
+        exposure_danger_zone = {
+            p.id: compute_danger_zone_strength(
+                p, gs.enemy_planets, gs.planet_by_id,
+                gs.orbiting_planet_ids, gs.angular_velocity,
+            )
+            for p in gs.my_planets
+        }
+        in_my_danger_zone = {
+            ep.id: any(
+                distance(ep.x, ep.y, m.x, m.y) <= DANGER_ZONE_RADIUS
+                for m in gs.my_planets
+            )
+            for ep in gs.enemy_planets
+        }
         return cls(inbound_friendly, inbound_enemy, inbound_enemy_pressure_map, threat, required_garrison,
-                   future_gap, future_required_garrison, exposure, security, target_security, enemy_battles)
+                   future_gap, future_required_garrison, exposure, security, target_security, enemy_battles,
+                   exposure_danger_zone, in_my_danger_zone)
 
 
 def _enemy_battle_opportunities(gs):

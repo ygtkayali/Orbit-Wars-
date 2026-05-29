@@ -26,12 +26,18 @@ def score_target(target, src, available, gs, view, stage):
     ))
     counter_factor = COUNTER_ATTACK_FACTOR if recently_launched else 1.0
 
+    target_sec = view.target_security.get(target.id, 0.5)
+    security_factor = max(TARGET_SECURITY_MIN,
+                          1.0 + TARGET_SECURITY_SLOPE * (target_sec - 0.5))
+
     garrison_cost = target.ships + 1 + (target.production * travel_turns if target.owner != -1 else 0)
+    if target.owner != -1 and view.in_my_danger_zone.get(target.id, False):
+        garrison_cost *= SMOTHER_COST_DISCOUNT
     if stage == "early":
-        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor
+        gross = target.production ** EARLY_PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor * security_factor
         score = gross / max(1, garrison_cost)
     else:
-        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor
+        gross = target.production ** PROD_VALUE_EXP * useful_turns * dist_discount * owner_factor * pressure_factor * counter_factor * closing_factor * security_factor
         score = gross - garrison_cost
     return score
 

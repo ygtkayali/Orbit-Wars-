@@ -126,13 +126,34 @@ def _reset_agent_state(module):
     ledger = getattr(module, "_target_ledger", None)
     if hasattr(ledger, "clear"):
         ledger.clear()
+    reset_shot_log = getattr(module, "reset_shot_log", None)
+    if callable(reset_shot_log):
+        reset_shot_log()
+    reset_shot_validator_stats = getattr(module, "reset_shot_validator_stats", None)
+    if callable(reset_shot_validator_stats):
+        reset_shot_validator_stats()
     agent_fn = getattr(module, "agent", None)
     _reset_pending_from_agent_fn(agent_fn)
     globals_ = getattr(agent_fn, "__globals__", {}) if agent_fn is not None else {}
     _reset_pending_from_agent_fn(globals_.get("_agent"))
 
 
-def run_episode(agent_paths, seed, debug=False, turns=None):
+def _configure_agent_module(module, shot_threshold=None):
+    if shot_threshold is not None and hasattr(module, "SHOT_VALIDATOR_THRESHOLD"):
+        module.SHOT_VALIDATOR_THRESHOLD = float(shot_threshold)
+
+
+def _agent_validator_stats(module):
+    get_stats = getattr(module, "get_shot_validator_stats", None)
+    if not callable(get_stats):
+        return None
+    try:
+        return get_stats()
+    except Exception as exc:
+        return {"load_error": "stats failed: " + repr(exc)}
+
+
+def run_episode(agent_paths, seed, debug=False, turns=None, shot_threshold=None):
     """Run one episode and return a metrics dict."""
     try:
         num_players = len(agent_paths)
@@ -140,6 +161,7 @@ def run_episode(agent_paths, seed, debug=False, turns=None):
         agents = []
         for slot, path in enumerate(agent_paths):
             module, agent_fn = _load_agent(path, slot)
+            _configure_agent_module(module, shot_threshold)
             modules.append(module)
             agents.append(agent_fn)
         for module in modules:
@@ -190,6 +212,7 @@ def run_episode(agent_paths, seed, debug=False, turns=None):
             game_len=game_len,
             snapshots=snapshots,
             accumulated=accumulated,
+            agent_stats=[_agent_validator_stats(module) for module in modules],
             error=None,
         )
     except Exception:
@@ -266,6 +289,159 @@ def _sfmt(v):
     return f"+{v}" if v >= 0 else str(v)
 
 
+def _fmt_pct(value):
+    return f"{100.0 * value:.1f}%"
+
+
+def _fmt_prob(value):
+    return "n/a" if value is None else f"{value:.3f}"
+
+
+def _stage_drop_bits(stats):
+    if not stats:
+        return []
+    stage_totals = {
+        "early": {"considered": 0, "dropped": 0},
+        "mid": {"considered": 0, "dropped": 0},
+        "late": {"considered": 0, "dropped": 0},
+    }
+    for key, bucket in (stats.get("buckets") or {}).items():
+        stage = str(key).split("|", 1)[0]
+        if stage not in stage_totals:
+            continue
+        stage_totals[stage]["considered"] += int(bucket.get("considered") or 0)
+        stage_totals[stage]["dropped"] += int(bucket.get("dropped") or 0)
+    bits = []
+    for stage in ("early", "mid", "late"):
+        considered = stage_totals[stage]["considered"]
+        dropped = stage_totals[stage]["dropped"]
+        if considered:
+            bits.append(f"{stage}={_fmt_pct(dropped / considered)} ({dropped}/{considered})")
+        else:
+            bits.append(f"{stage}=n/a")
+    return bits
+
+
+def _print_game_validator_drops(stats):
+    bits = _stage_drop_bits(stats)
+    if bits:
+        print("    drops by stage: " + "  ".join(bits))
+
+
+def _empty_validator_totals():
+    return {
+        "games": 0,
+        "considered": 0,
+        "dropped": 0,
+        "kept": 0,
+        "prob_sum_dropped": 0.0,
+        "prob_sum_kept": 0.0,
+        "load_errors": 0,
+        "load_error_samples": {},
+        "buckets": {},
+        "drop_samples": [],
+    }
+
+
+def _add_validator_stats(totals, stats):
+    if not stats:
+        return
+    totals["games"] += 1
+    totals["considered"] += int(stats.get("considered") or 0)
+    totals["dropped"] += int(stats.get("dropped") or 0)
+    totals["kept"] += int(stats.get("kept") or 0)
+    totals["prob_sum_dropped"] += float(stats.get("prob_sum_dropped") or 0.0)
+    totals["prob_sum_kept"] += float(stats.get("prob_sum_kept") or 0.0)
+    load_error = stats.get("load_error")
+    if load_error:
+        totals["load_errors"] += 1
+        load_error = str(load_error)
+        totals["load_error_samples"][load_error] = (
+            totals["load_error_samples"].get(load_error, 0) + 1
+        )
+    for key, bucket in (stats.get("buckets") or {}).items():
+        out = totals["buckets"].setdefault(key, {
+            "considered": 0,
+            "dropped": 0,
+            "kept": 0,
+            "prob_sum_dropped": 0.0,
+            "prob_sum_kept": 0.0,
+        })
+        for field in ("considered", "dropped", "kept"):
+            out[field] += int(bucket.get(field) or 0)
+        for field in ("prob_sum_dropped", "prob_sum_kept"):
+            out[field] += float(bucket.get(field) or 0.0)
+    samples = totals["drop_samples"]
+    for sample in stats.get("drop_samples") or ():
+        if len(samples) >= 20:
+            break
+        samples.append(dict(sample))
+
+
+def _print_validator_summary(totals):
+    if not totals["games"]:
+        return
+    considered = totals["considered"]
+    dropped = totals["dropped"]
+    kept = totals["kept"]
+    drop_rate = dropped / considered if considered else 0.0
+    avg_considered = considered / totals["games"] if totals["games"] else 0.0
+    avg_dropped = dropped / totals["games"] if totals["games"] else 0.0
+    avg_prob_dropped = totals["prob_sum_dropped"] / dropped if dropped else None
+    avg_prob_kept = totals["prob_sum_kept"] / kept if kept else None
+    print(f"\n  ── shot validator ──")
+    print(
+        f"  games={totals['games']}  considered={considered}  "
+        f"dropped={dropped}  kept={kept}  drop%={_fmt_pct(drop_rate)}"
+    )
+    print(
+        f"  shots/game={avg_considered:.2f}  drops/game={avg_dropped:.2f}  "
+        f"p_drop={_fmt_prob(avg_prob_dropped)}  p_keep={_fmt_prob(avg_prob_kept)}  "
+        f"load_errors={totals['load_errors']}"
+    )
+    if totals["load_error_samples"]:
+        print("  load_error samples:")
+        for message, count in sorted(
+            totals["load_error_samples"].items(),
+            key=lambda item: (-item[1], item[0]),
+        )[:3]:
+            print(f"    {count}x {message[:180]}")
+    if totals["buckets"]:
+        print("\n  ── validator buckets ──")
+        for key, bucket in sorted(totals["buckets"].items()):
+            considered_b = bucket["considered"]
+            dropped_b = bucket["dropped"]
+            kept_b = bucket["kept"]
+            avg_drop_p = (
+                bucket["prob_sum_dropped"] / dropped_b
+                if dropped_b else None
+            )
+            avg_keep_p = (
+                bucket["prob_sum_kept"] / kept_b
+                if kept_b else None
+            )
+            print(
+                f"  {key:22s} n={considered_b:5d} "
+                f"drop={_fmt_pct(dropped_b / considered_b if considered_b else 0.0):>6s} "
+                f"p_drop={_fmt_prob(avg_drop_p)} p_keep={_fmt_prob(avg_keep_p)}"
+            )
+    if totals["drop_samples"]:
+        print("\n  ── validator drop samples ──")
+        for sample in totals["drop_samples"][:10]:
+            print(
+                "  "
+                f"t={sample.get('turn')} {sample.get('stage')} {sample.get('priority')} "
+                f"#{sample.get('source_id')}->{sample.get('target_id')} "
+                f"ships={sample.get('ships')} eta={sample.get('eta')} "
+                f"p={_fmt_prob(sample.get('prob'))} th={_fmt_prob(sample.get('threshold'))} "
+                f"score={_sfmt(round(sample.get('biased_score') or 0))} "
+                f"need={sample.get('capture_need')} mult={_fmt_prob(sample.get('send_mult'))} "
+                f"prod={sample.get('target_production')} "
+                f"src_after={sample.get('source_after_send_ships')} "
+                f"src_margin={sample.get('source_after_send_reserve_margin')}"
+            )
+
+
 def _rank_for_index(rewards, idx):
     reward = rewards[idx]
     if reward is None:
@@ -297,7 +473,7 @@ def _delta_vs_others(values, idx):
 
 # ── comparison suite ──────────────────────────────────────────────────────────
 
-def suite_compare(baseline, seeds, debug, workers=None, turns=None):
+def suite_compare(baseline, seeds, debug, workers=None, turns=None, shot_threshold=None):
     wins = losses = draws = errors = 0
 
     # Per-game outcome lists (from new agent's perspective)
@@ -319,6 +495,7 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
 
     # Per-outcome ship deltas
     outcome_ships = {"W": [], "L": [], "D": []}
+    validator_totals = _empty_validator_totals()
 
     # Game-length buckets
     quick_games  = 0   # < 100 turns
@@ -339,7 +516,7 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
     print(f"\n=== new vs {baseline} (both sides, {len(jobs)} games{turn_label}, {n_workers} workers) ===")
 
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
-        futures = [executor.submit(run_episode, agents, seed, debug, turns)
+        futures = [executor.submit(run_episode, agents, seed, debug, turns, shot_threshold)
                    for seed, side_label, agents, new_idx, opp_idx in jobs]
 
     for (seed, side_label, agents, new_idx, opp_idx), future in zip(jobs, futures):
@@ -349,6 +526,11 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
         if data.get("error") or _has_error_status(data):
             errors += 1
             continue
+
+        agent_stats = data.get("agent_stats") or []
+        if new_idx < len(agent_stats):
+            _print_game_validator_drops(agent_stats[new_idx])
+            _add_validator_stats(validator_totals, agent_stats[new_idx])
 
         r = data["rewards"][new_idx]
         outcome = _outcome_for_reward(r)
@@ -455,13 +637,15 @@ def suite_compare(baseline, seeds, debug, workers=None, turns=None):
         if lst:
             print(f"  {label:7}: avg {_sfmt(_avg(lst))}   median {_sfmt(_median(lst))}")
 
+    _print_validator_summary(validator_totals)
+
     win_pct = 100.0 * wins / n_clean if n_clean > 0 else 0.0
     print(f"\n  ── win/loss (secondary) ──")
     print(f"  {wins}W / {losses}L / {draws}D / {errors}E  "
           f"win%={win_pct:.1f}%  ({total} games vs {baseline})")
 
 
-def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=None):
+def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=None, shot_threshold=None):
     errors = 0
     wins = 0
     place_counts = {1: 0, 2: 0, 3: 0, 4: 0}
@@ -477,6 +661,7 @@ def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=Non
     snap_ships = {t: [] for t in SNAPSHOT_TURNS}
     snap_pl = {t: [] for t in SNAPSHOT_TURNS}
     snap_prod = {t: [] for t in SNAPSHOT_TURNS}
+    validator_totals = _empty_validator_totals()
 
     opponents = [path for path in agent_paths if path != NEW_AGENT]
     jobs = []
@@ -497,7 +682,7 @@ def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=Non
 
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
         futures = [
-            executor.submit(run_episode, agents, seed, debug, turns)
+            executor.submit(run_episode, agents, seed, debug, turns, shot_threshold)
             for seed, slot_label, agents, main_idx in jobs
         ]
 
@@ -508,6 +693,11 @@ def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=Non
         if data.get("error"):
             errors += 1
             continue
+
+        agent_stats = data.get("agent_stats") or []
+        if main_idx < len(agent_stats):
+            _print_game_validator_drops(agent_stats[main_idx])
+            _add_validator_stats(validator_totals, agent_stats[main_idx])
 
         rewards = data["rewards"]
         place = _placement_for_index(data, main_idx)
@@ -586,6 +776,8 @@ def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=Non
     if game_lengths:
         print(f"  avg {_avg(game_lengths)} turns   median {_median(game_lengths)} turns")
 
+    _print_validator_summary(validator_totals)
+
 
 # ── entry point ───────────────────────────────────────────────────────────────
 
@@ -621,6 +813,13 @@ def main():
         help="Optional max episode steps for faster metric screening (default: full game)",
     )
     parser.add_argument(
+        "--shot-threshold", type=float, default=None,
+        help=(
+            "Override SHOT_VALIDATOR_THRESHOLD for agents that define it "
+            "(default: use the agent file value)"
+        ),
+    )
+    parser.add_argument(
         "--canary", default=None,
         metavar="PATH",
         help="Run a second suite vs this baseline after the main one (absolute-strength check)",
@@ -640,7 +839,12 @@ def main():
         print(f"New agent : {NEW_AGENT}")
         print(f"Opponents : {', '.join(args.four_agents[1:])}")
         print(f"Seeds     : range({args.n})  ->  {len(seeds) * 4} total games")
-        suite_compare_four_player(args.four_agents, seeds, args.debug, args.workers, args.turns)
+        if args.shot_threshold is not None:
+            print(f"Shot threshold override: {args.shot_threshold:.2f}")
+        suite_compare_four_player(
+            args.four_agents, seeds, args.debug, args.workers,
+            args.turns, args.shot_threshold,
+        )
         return
 
     if not os.path.exists(args.baseline):
@@ -651,7 +855,12 @@ def main():
     print(f"New agent : {NEW_AGENT}")
     print(f"Baseline  : {args.baseline}")
     print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
-    suite_compare(args.baseline, seeds, args.debug, args.workers, args.turns)
+    if args.shot_threshold is not None:
+        print(f"Shot threshold override: {args.shot_threshold:.2f}")
+    suite_compare(
+        args.baseline, seeds, args.debug, args.workers,
+        args.turns, args.shot_threshold,
+    )
 
     if args.canary:
         if not os.path.exists(args.canary):
@@ -660,7 +869,12 @@ def main():
             print(f"\nNew agent : {NEW_AGENT}")
             print(f"Canary    : {args.canary}")
             print(f"Seeds     : range({args.n})  ->  {len(seeds) * 2} total games")
-            suite_compare(args.canary, seeds, args.debug, args.workers, args.turns)
+            if args.shot_threshold is not None:
+                print(f"Shot threshold override: {args.shot_threshold:.2f}")
+            suite_compare(
+                args.canary, seeds, args.debug, args.workers,
+                args.turns, args.shot_threshold,
+            )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ Usage:
     python view_game.py --seed 7 --out /tmp/my_game.html --no-open
     python view_game.py --seed 7 --trace trace.txt          # P0 trace
     python view_game.py --seed 7 --trace trace.txt --trace-player 1
+    python view_game.py --seed 7 --p0 shot_validator_model.py --ml-trace ml.txt
 """
 
 import argparse
@@ -69,6 +70,10 @@ def main() -> None:
                     help="Write agent stderr trace to FILE instead of losing it")
     ap.add_argument("--trace-player", type=int, default=0, choices=[0, 1, 2, 3],
                     help="Which player's trace to capture (default: 0)")
+    ap.add_argument("--ml-trace", default=None, metavar="FILE",
+                    help="Write shot-validator ML decisions for trace-player to FILE")
+    ap.add_argument("--ml-trace-kept", action="store_true",
+                    help="Include kept ML decisions too; default logs drops only")
     args = ap.parse_args()
 
     if args.p1 is None:
@@ -78,6 +83,8 @@ def main() -> None:
 
     if args.trace:
         os.environ["AGENT_V3_EXPLAIN"] = "1"
+    if args.ml_trace:
+        os.environ["ORBIT_WARS_ML_TRACE"] = "all" if args.ml_trace_kept else "drops"
 
     agents = [args.p0, args.p1]
     if args.players == 4:
@@ -110,6 +117,22 @@ def main() -> None:
         with open(args.trace, "w") as fh:
             fh.write("".join(lines))
         print(f"trace  → {args.trace}  ({len(lines)} turns logged)")
+
+    if args.ml_trace:
+        player_idx = args.trace_player
+        lines = []
+        for step_logs in env.logs:
+            if player_idx < len(step_logs):
+                stderr = step_logs[player_idx].get("stderr", "")
+                if stderr:
+                    lines.extend(
+                        line + "\n"
+                        for line in stderr.splitlines()
+                        if "[ml-validator]" in line
+                    )
+        with open(args.ml_trace, "w") as fh:
+            fh.write("".join(lines))
+        print(f"ml trace → {args.ml_trace}  ({len(lines)} decisions logged)")
 
     html = env.render(mode="html", width=args.width, height=args.height)
 

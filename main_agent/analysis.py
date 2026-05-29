@@ -171,6 +171,18 @@ def compute_exposure_pressure(planet, enemy_planets, planet_by_id,
     return total
 
 
+def compute_danger_zone_strength(planet, enemy_planets, planet_by_id,
+                                 orbiting_planet_ids, angular_velocity):
+    """Total ship count of enemy planets currently within DANGER_ZONE_RADIUS."""
+    my_pos = orbit_position(planet.id, planet_by_id, orbiting_planet_ids, angular_velocity, 0)
+    total = 0.0
+    for ep in enemy_planets:
+        ep_pos = orbit_position(ep.id, planet_by_id, orbiting_planet_ids, angular_velocity, 0)
+        if distance(my_pos[0], my_pos[1], ep_pos[0], ep_pos[1]) <= DANGER_ZONE_RADIUS:
+            total += ep.ships
+    return total
+
+
 def closing_threat_to(src, target, planet_by_id, orbiting_planet_ids, angular_velocity,
                       horizon=EXPOSURE_HORIZON):
     """Closing threat contribution of one enemy planet toward src over the horizon."""
@@ -294,6 +306,14 @@ def inbound_enemy_pressure(planet_id, enemy_fleets, planet_by_id, orbiting_plane
         )
         if eta > 0
     )
+
+
+def inbound_contest_fleet(planet_id, enemy_fleets, planet_by_id,
+                          orbiting_planet_ids=None, angular_velocity=0.0):
+    """Closest enemy fleet inbound to planet_id: returns (eta, ships) or None."""
+    waves = _inbound_waves(planet_id, enemy_fleets, planet_by_id,
+                           orbiting_planet_ids, angular_velocity)
+    return min(waves, key=lambda w: w[0]) if waves else None
 
 
 def inbound_friendly_ships_near_eta(planet_id, my_fleets, planet_by_id, arrival_eta,
