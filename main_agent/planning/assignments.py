@@ -34,14 +34,32 @@ def source_first_assignments(gs, view, target_pool, priority, enemy_awareness,
 
 def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
                ctx, stage, finish_mode, trace, source_contexts):
+    """Global highest-score-first solo allocation.
+
+    Instead of iterating sources by ship count and letting each fire once at its
+    own best target, we score every (source, target) pair, then repeatedly fire
+    the single globally best-ranked feasible pair, recomputing after each fire.
+
+    Ranking key per pair: target_roi in mid/late, biased_score in early. In both
+    cases biased_score still gates the candidate set (top-K per source) exactly as
+    before; only the across-source ordering of who fires first changes.
+
+    One-fire-per-source cap is kept: a source drops out after it fires once.
+
+    Optimization: a non-firing source's availability and scores are invariant
+    across the pass (committed only changes for the source that fires, and that
+    source then drops out; planned_support only grows for already-targeted
+    targets). So each source's scored candidate list is computed once up front and
+    reused; we only re-pick the best live pair each iteration.
+    """
     coop_needed = []
     seen_coop = set()
+    use_roi = stage in ("mid", "late")
 
-    sources = sorted(gs.my_planets,
-                     key=lambda p: p.ships - ctx.committed.get(p.id, 0),
-                     reverse=True)
-
-    for src in sources:
+    # Per-source candidate lists, built once. Each entry:
+    #   {src, src_ctx, available, items: [(target, score, bias_note, key), ...]}
+    candidates = []
+    for src in gs.my_planets:
         src_ctx = source_contexts.get(src.id) if source_contexts else None
         if src_ctx is not None and src_ctx.allowed_priorities and priority not in src_ctx.allowed_priorities:
             if trace is not None:
@@ -55,8 +73,6 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         available = src.ships - ctx.committed.get(src.id, 0) - reserve
         if available <= 0:
             continue
-
-        fi = {} if finish_mode else ctx.friendly_inbound
 
         scored = sorted(
             [(t, score, bias_note)
@@ -77,70 +93,86 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
             else:
                 uncovered.append((t, s, b))
 
-        top = uncovered[:TARGET_CHECK_LIMIT]
-        if stage in ("mid", "late"):
-            top = sorted(
-                top,
-                key=lambda x: target_roi(x[0], src, available, gs, view, stage,
-                                          ctx.planned_support),
-                reverse=True,
-            )
+        items = []
+        for t, s, b in uncovered[:TARGET_CHECK_LIMIT]:
+            key = target_roi(t, src, available, gs, view, stage,
+                             ctx.planned_support) if use_roi else s
+            items.append((t, s, b, key))
+        if items:
+            candidates.append({"src": src, "src_ctx": src_ctx,
+                               "available": available, "items": items})
 
-        fired = False
-        for target, score, bias_note in top:
-            option = capture_option(target, src, available, fi, ctx.enemy_inbound,
-                                    ctx.planned_support, enemy_awareness, gs)
-            if option is None:
-                if target.id not in ctx.targeted and target.id not in seen_coop:
-                    if ((target.owner != -1 or target.production >= COOP_MIN_PRODUCTION)
-                            and use_local_strike_group(target, gs, stage) > 0):
-                        coop_needed.append(target)
-                        seen_coop.add(target.id)
-                if trace is not None:
-                    trace.append(
-                        f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
-                        f" (avail={available:.0f}, score={score:.1f},"
-                        f" target_ships={target.ships}, target_prod={target.production}"
-                        f"{bias_note})"
-                    )
+    fired_sources = set()      # cap: at most one solo fire per source
+    dead_pairs = set()         # (src_id, target_id) pairs that failed capture/aim
+
+    while True:
+        best = None  # (key, cand, target, score, bias_note)
+        for cand in candidates:
+            if cand["src"].id in fired_sources:
                 continue
-            needed, travel_turns = option
-            # Planner tracks two counters per source:
-            #  - committed (+= needed): planning view, drives subsequent decisions.
-            #  - exec_committed (+= send): execution view, caps the buffered send
-            #    so it matches what the executor will actually have available.
-            cap = src.ships - ctx.exec_committed.get(src.id, 0)
-            send = buffered_send(needed, src, target.id, gs, stage, cap)
-            if aim_angle(src.x, src.y, src.radius, target.id,
-                         gs.planet_by_id, gs.orbiting_planet_ids,
-                         gs.angular_velocity, send) is None:
-                if trace is not None:
-                    trace.append(
-                        f"  [#{src.id}->{target.id}]: aim_angle failed"
-                        f" (needed={needed}, send={send}, score={score:.1f}{bias_note})"
-                    )
-                continue
-            ctx.intents.append(Intent(src.id, target.id, send, priority,
-                                      min_capture=int(needed),
-                                      eta=gs.turn + travel_turns))
-            ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
-            ctx.exec_committed[src.id] = ctx.exec_committed.get(src.id, 0) + send
-            ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed
-            ctx.targeted.add(target.id)
+            for t, s, b, key in cand["items"]:
+                if t.id in ctx.targeted or (cand["src"].id, t.id) in dead_pairs:
+                    continue
+                if best is None or key > best[0]:
+                    best = (key, cand, t, s, b)
+        if best is None:
+            break
+
+        _, cand, target, score, bias_note = best
+        src       = cand["src"]
+        available = cand["available"]
+        fi = {} if finish_mode else ctx.friendly_inbound
+
+        option = capture_option(target, src, available, fi, ctx.enemy_inbound,
+                                ctx.planned_support, enemy_awareness, gs)
+        if option is None:
+            dead_pairs.add((src.id, target.id))
+            if target.id not in ctx.targeted and target.id not in seen_coop:
+                if ((target.owner != -1 or target.production >= COOP_MIN_PRODUCTION)
+                        and use_local_strike_group(target, gs, stage) > 0):
+                    coop_needed.append(target)
+                    seen_coop.add(target.id)
             if trace is not None:
                 trace.append(
-                    f"  [#{src.id}->{target.id}]: FIRE {send} (need={needed})"
+                    f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
                     f" (avail={available:.0f}, score={score:.1f},"
                     f" target_ships={target.ships}, target_prod={target.production}"
                     f"{bias_note})"
                 )
-            fired = True
-            break
-        if trace is not None and not fired and scored:
-            tried = ",".join(f"#{t.id}({s:.1f}{b})" for t, s, b in scored[:TARGET_CHECK_LIMIT])
+            continue
+
+        needed, travel_turns = option
+        # Planner tracks two counters per source:
+        #  - committed (+= needed): planning view, drives subsequent decisions.
+        #  - exec_committed (+= send): execution view, caps the buffered send
+        #    so it matches what the executor will actually have available.
+        cap = src.ships - ctx.exec_committed.get(src.id, 0)
+        send = buffered_send(needed, src, target.id, gs, stage, cap)
+        if aim_angle(src.x, src.y, src.radius, target.id,
+                     gs.planet_by_id, gs.orbiting_planet_ids,
+                     gs.angular_velocity, send) is None:
+            dead_pairs.add((src.id, target.id))
+            if trace is not None:
+                trace.append(
+                    f"  [#{src.id}->{target.id}]: aim_angle failed"
+                    f" (needed={needed}, send={send}, score={score:.1f}{bias_note})"
+                )
+            continue
+
+        ctx.intents.append(Intent(src.id, target.id, send, priority,
+                                  min_capture=int(needed),
+                                  eta=gs.turn + travel_turns))
+        ctx.committed[src.id] = ctx.committed.get(src.id, 0) + needed
+        ctx.exec_committed[src.id] = ctx.exec_committed.get(src.id, 0) + send
+        ctx.planned_support[target.id] = ctx.planned_support.get(target.id, 0) + needed
+        ctx.targeted.add(target.id)
+        fired_sources.add(src.id)
+        if trace is not None:
             trace.append(
-                f"  [#{src.id}]: no fire"
-                f" (avail={available:.0f}, reserve={reserve:.0f}, tried {tried})"
+                f"  [#{src.id}->{target.id}]: FIRE {send} (need={needed})"
+                f" (avail={available:.0f}, score={score:.1f},"
+                f" target_ships={target.ships}, target_prod={target.production}"
+                f"{bias_note})"
             )
 
     return coop_needed
