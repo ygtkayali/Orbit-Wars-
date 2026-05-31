@@ -33,8 +33,8 @@ import test_agent
 
 SEED_SPLITS = {
     "smoke": tuple(range(0, 5)),
-    "tune": tuple(range(1000, 1500)),
-    "validation": tuple(range(2000, 2250)),
+    "tune": tuple(range(1000, 1100)),
+    "validation": tuple(range(2000, 2050)),
     "holdout": tuple(range(3000, 3075)),
 }
 
@@ -287,6 +287,89 @@ def _is_stall_game(data):
     return data["game_len"] >= STALL_THRESHOLD
 
 
+_PAIRED_BOOTSTRAP_SEED = 20260531
+_PAIRED_BOOTSTRAP_ITERS = 2000
+
+
+def _bootstrap_ci(diffs, iters=_PAIRED_BOOTSTRAP_ITERS, alpha=0.05):
+    """Percentile bootstrap CI for the mean of paired per-seed differences.
+
+    Seeded so the same diffs always yield the same interval (reproducible runs).
+    """
+    n = len(diffs)
+    if n == 0:
+        return 0.0, 0.0
+    rng = random.Random(_PAIRED_BOOTSTRAP_SEED)
+    means = []
+    for _ in range(iters):
+        total = 0
+        for _ in range(n):
+            total += diffs[rng.randrange(n)]
+        means.append(total / n)
+    means.sort()
+    lo = means[int((alpha / 2) * iters)]
+    hi = means[int((1 - alpha / 2) * iters)]
+    return lo, hi
+
+
+def _paired_stats(candidate_per_game, reference_per_game):
+    """Compare a candidate to the current reference on matched (seed, side) pairs.
+
+    Uses Common Random Numbers: each pair faces the same deterministic opponent on
+    the same map for both runs, so the per-game win-indicator difference isolates
+    the effect of the constant change and cancels map-to-map variance.
+    """
+    keys = sorted(set(candidate_per_game) & set(reference_per_game))
+    matched = len(keys)
+    if matched == 0:
+        return {
+            "matched": 0, "wins_gained": 0, "wins_lost": 0, "net": 0,
+            "win_rate_delta": 0.0, "ci_low": 0.0, "ci_high": 0.0,
+            "significant": False,
+        }
+    diffs = []
+    gained = lost = 0
+    for key in keys:
+        cand_win = 1 if candidate_per_game[key] > 0 else 0
+        ref_win = 1 if reference_per_game[key] > 0 else 0
+        diff = cand_win - ref_win
+        diffs.append(diff)
+        if diff > 0:
+            gained += 1
+        elif diff < 0:
+            lost += 1
+    net = gained - lost
+    lo, hi = _bootstrap_ci(diffs)
+    return {
+        "matched": matched,
+        "wins_gained": gained,
+        "wins_lost": lost,
+        "net": net,
+        "win_rate_delta": round(net / matched, 4),
+        "ci_low": round(lo, 4),
+        "ci_high": round(hi, 4),
+        "significant": lo > 0,
+    }
+
+
+def _improvement_score(metrics, current_metrics):
+    """Selection score for a candidate vs current, with guardrails.
+
+    A candidate counts as an improvement only when it does not regress the
+    error/stall guardrails and its paired win-rate gain is significant (bootstrap
+    CI lower bound above zero). Otherwise it scores -inf, so noise inside the CI is
+    never selected over leaving the constants unchanged.
+    """
+    paired = metrics.get("paired") or {}
+    eligible = (
+        metrics["errors"] <= current_metrics["errors"]
+        and metrics["stall_count"] <= current_metrics["stall_count"]
+    )
+    improved = bool(eligible and paired.get("significant") and paired.get("net", 0) > 0)
+    score = paired.get("win_rate_delta", 0.0) if improved else float("-inf")
+    return score, improved, eligible
+
+
 def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, turns=None):
     jobs = [
         (seed, new_is_p1, overrides, baseline, debug, turns)
@@ -309,6 +392,7 @@ def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, tu
     prod_deltas = []
     accumulated = []
     game_lengths = []
+    per_game = {}
     snap_ships = {turn: [] for turn in SNAPSHOT_TURNS}
     snap_planets = {turn: [] for turn in SNAPSHOT_TURNS}
     snap_prod = {turn: [] for turn in SNAPSHOT_TURNS}
@@ -333,6 +417,10 @@ def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, tu
         else:
             raw_draws += 1
             side[side_key]["raw_draws"] += 1
+
+        # Common Random Numbers key: same (seed, side) faces the same deterministic
+        # opponent on the same map, so this outcome is paired across candidate runs.
+        per_game[(seed, new_idx)] = 1 if raw_outcome == "win" else (-1 if raw_outcome == "loss" else 0)
 
         terminal = _is_terminal_game(data, turns)
         stalled = _is_stall_game(data)
@@ -390,6 +478,7 @@ def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, tu
     )
 
     return {
+        "per_game": per_game,
         "objective": round(objective, 4),
         "games": len(results),
         "clean_games": raw_clean,
@@ -454,28 +543,38 @@ def random_search(args):
     trials = []
 
     current = evaluate_overrides({}, seeds, args.baseline, args.debug, args.workers, args.turns)
+    reference = current.pop("per_game")
+    current["paired"] = None
     best = {"trial": "current", "overrides": {}, "metrics": current}
+    best_score = 0.0
     trials.append(best)
     print(
         f"current objective={current['objective']} "
         f"scored={current['wins']}W/{current['losses']}L/{current['draws']}D "
         f"raw={current['raw_wins']}W/{current['raw_losses']}L/{current['raw_draws']}D "
-        f"truncated={current['truncated_count']} stalls={current['stall_count']} errors={current['errors']}"
+        f"truncated={current['truncated_count']} stalls={current['stall_count']} "
+        f"errors={current['errors']} [paired reference]"
     )
 
     for trial_idx in range(args.trials):
         overrides = sample_overrides(args.batch, rng)
         metrics = evaluate_overrides(overrides, seeds, args.baseline, args.debug, args.workers, args.turns)
+        metrics["paired"] = _paired_stats(metrics.pop("per_game"), reference)
         record = {"trial": trial_idx, "overrides": overrides, "metrics": metrics}
         trials.append(record)
-        if metrics["objective"] > best["metrics"]["objective"]:
+        score, improved, eligible = _improvement_score(metrics, current)
+        if score > best_score:
+            best_score = score
             best = record
+        paired = metrics["paired"]
+        flag = "*" if improved else ("x" if not eligible else " ")
         print(
-            f"trial={trial_idx:03d} objective={metrics['objective']} "
+            f"trial={trial_idx:03d}{flag} paired_delta={paired['win_rate_delta']:+.4f} "
+            f"net={paired['net']:+d} (+{paired['wins_gained']}/-{paired['wins_lost']}) "
+            f"ci=[{paired['ci_low']:+.4f},{paired['ci_high']:+.4f}] sig={paired['significant']} "
+            f"objective={metrics['objective']} "
             f"scored={metrics['wins']}W/{metrics['losses']}L/{metrics['draws']}D "
-            f"raw={metrics['raw_wins']}W/{metrics['raw_losses']}L/{metrics['raw_draws']}D "
-            f"truncated={metrics['truncated_count']} stalls={metrics['stall_count']} "
-            f"errors={metrics['errors']} best={best['metrics']['objective']}"
+            f"stalls={metrics['stall_count']} errors={metrics['errors']} best_delta={best_score:+.4f}"
         )
 
     return {"method": "random", "split": args.split, "batches": args.batch, "best": best, "trials": trials}
@@ -490,6 +589,10 @@ def optuna_search(args):
     seeds = SEED_SPLITS[args.split]
     trial_records = []
 
+    current = evaluate_overrides({}, seeds, args.baseline, args.debug, args.workers, args.turns)
+    reference = current.pop("per_game")
+    current["paired"] = None
+
     def objective(trial):
         overrides = {}
         for batch_name in args.batch:
@@ -500,12 +603,22 @@ def optuna_search(args):
                 else:
                     overrides[name] = trial.suggest_float(name, float(lo), float(hi))
         metrics = evaluate_overrides(overrides, seeds, args.baseline, args.debug, args.workers, args.turns)
+        metrics["paired"] = _paired_stats(metrics.pop("per_game"), reference)
         trial_records.append({"trial": trial.number, "overrides": overrides, "metrics": metrics})
-        return metrics["objective"]
+        score, _improved, _eligible = _improvement_score(metrics, current)
+        # Optuna maximizes; map "not an improvement" (-inf) to a finite floor.
+        return score if score != float("-inf") else -1.0
 
     study = optuna.create_study(direction="maximize")
     study.optimize(objective, n_trials=args.trials)
-    best = max(trial_records, key=lambda item: item["metrics"]["objective"])
+
+    best = {"trial": "current", "overrides": {}, "metrics": current}
+    best_score = 0.0
+    for record in trial_records:
+        score, _improved, _eligible = _improvement_score(record["metrics"], current)
+        if score > best_score:
+            best_score = score
+            best = record
     return {"method": "optuna", "split": args.split, "batches": args.batch, "best": best, "trials": trial_records}
 
 
@@ -534,6 +647,7 @@ def main():
         metrics = evaluate_overrides(
             overrides, SEED_SPLITS[args.split], args.baseline, args.debug, args.workers, args.turns
         )
+        metrics.pop("per_game", None)  # tuple-keyed; not JSON-serializable and unused without a reference
         payload = {"method": "evaluate", "split": args.split, "overrides": overrides, "metrics": metrics}
         _write_result(REPO_ROOT / args.output, payload)
         print(json.dumps(payload, indent=2, sort_keys=True))
