@@ -20,13 +20,27 @@ def _target_enemy_pressure(target_id, enemy_inbound, enemy_awareness):
 
 def race_adjusted_garrison(target, our_travel_turns, enemy_fleets, planet_by_id,
                            orbiting_planet_ids, angular_velocity):
-    """For neutral targets, simulate enemy fleet waves up to our arrival and
-    return the garrison we will actually face. Returns None when no enemy fleet
-    arrives before us (fall back to standard calculation)."""
-    if target.owner != -1:
-        return None
+    """Garrison we will actually face at our arrival, accounting for enemy fleet
+    timing up to `our_travel_turns`.
+
+    Neutral targets: enemy waves may capture the planet before us; simulate the
+    swing and return the resulting garrison. Returns None when no enemy fleet
+    arrives before us (caller falls back to the standard calculation).
+
+    Enemy-owned targets (capture-only): own production accrues over our travel and
+    enemy reinforcement fleets arriving *before* our ETA add to the garrison we
+    must overcome. Reinforcements landing after we arrive don't affect the
+    capture, so they're excluded — this routes the target through capture_need's
+    adj_garrison path, suppressing the flat (untimed) enemy_pressure term."""
     waves = _gather_threat_waves(target, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
-    if not waves or waves[0][0] >= our_travel_turns:
+    if not waves:
+        return None
+
+    if target.owner != -1:
+        reinforcements = sum(ships for eta, ships in waves if eta < our_travel_turns)
+        return float(target.ships) + target.production * our_travel_turns + reinforcements
+
+    if waves[0][0] >= our_travel_turns:
         return None
     garrison = float(target.ships)
     enemy_captured = False

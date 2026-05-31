@@ -150,7 +150,7 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         send = buffered_send(needed, src, target.id, gs, stage, cap)
         if aim_angle(src.x, src.y, src.radius, target.id,
                      gs.planet_by_id, gs.orbiting_planet_ids,
-                     gs.angular_velocity, send) is None:
+                     gs.angular_velocity, send, turn=gs.turn) is None:
             dead_pairs.add((src.id, target.id))
             if trace is not None:
                 trace.append(

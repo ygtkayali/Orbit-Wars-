@@ -48,7 +48,7 @@ def buffered_send(needed, src, target_id, gs, stage, cap):
         if buffered > needed:
             angle = aim_angle(src.x, src.y, src.radius, target_id,
                               gs.planet_by_id, gs.orbiting_planet_ids,
-                              gs.angular_velocity, buffered)
+                              gs.angular_velocity, buffered, turn=gs.turn)
             if angle is not None:
                 return buffered
         return needed

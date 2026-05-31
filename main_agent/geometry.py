@@ -117,7 +117,12 @@ def swept_circle_hit(fleet_start, fleet_end, target_start, target_end, target_ra
 
 def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
                    orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns,
-                   comet_groups=None, comet_planet_ids=None):
+                   comet_groups=None, comet_planet_ids=None, phase_offset=0):
+    # phase_offset shifts where planets are during the fleet's flight. On the
+    # game's first tick (step 0) the engine advances orbits by `av * step = 0`,
+    # so planets are frozen during a turn-0 launch tick and lag the fleet's
+    # flight-step count by one orbital tick for the whole flight; pass
+    # phase_offset=-1 then so the swept-hit check matches the engine.
     target = planet_by_id[target_id]
     speed = fleet_speed(num_ships)
     dx = math.cos(angle)
@@ -126,17 +131,19 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
     fy = from_y + dy * (source_radius + LAUNCH_CLEARANCE)
     obstacle_ids = [pid for pid in planet_by_id if pid != target_id]
     for turn in range(1, max_turns + 1):
+        ph_start = max(0, turn - 1 + phase_offset)
+        ph_end   = max(0, turn + phase_offset)
         old_fleet = (fx, fy)
         fx += dx * speed
         fy += dy * speed
         new_fleet = (fx, fy)
         target_start = predicted_position(
             target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
-            turn - 1, comet_groups, comet_planet_ids,
+            ph_start, comet_groups, comet_planet_ids,
         )
         target_end = predicted_position(
             target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
-            turn, comet_groups, comet_planet_ids,
+            ph_end, comet_groups, comet_planet_ids,
         )
         if target_start is None or target_end is None:
             return None
@@ -148,11 +155,11 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
             obs = planet_by_id[pid]
             obs_start = predicted_position(
                 pid, planet_by_id, orbiting_planet_ids, angular_velocity,
-                turn - 1, comet_groups, comet_planet_ids,
+                ph_start, comet_groups, comet_planet_ids,
             )
             obs_end = predicted_position(
                 pid, planet_by_id, orbiting_planet_ids, angular_velocity,
-                turn, comet_groups, comet_planet_ids,
+                ph_end, comet_groups, comet_planet_ids,
             )
             if obs_start is None or obs_end is None:
                 continue
@@ -180,7 +187,8 @@ def _candidate_angles(base_angle, from_x, from_y, tx, ty, target_radius,
 
 def _valid_aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
                      orbiting_planet_ids, angular_velocity, num_ships, tx, ty,
-                     max_turns, comet_groups=None, comet_planet_ids=None):
+                     max_turns, comet_groups=None, comet_planet_ids=None,
+                     phase_offset=0):
     base_angle = angle_to(from_x, from_y, tx, ty)
     target = planet_by_id[target_id]
     for angle in _candidate_angles(
@@ -190,7 +198,7 @@ def _valid_aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
         if first_hit_turn(
             from_x, from_y, source_radius, target_id, planet_by_id,
             orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns,
-            comet_groups, comet_planet_ids,
+            comet_groups, comet_planet_ids, phase_offset,
         ) is not None:
             return angle
     return None
@@ -198,7 +206,16 @@ def _valid_aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
 
 def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
               orbiting_planet_ids, angular_velocity, num_ships,
-              comet_groups=None, comet_planet_ids=None):
+              comet_groups=None, comet_planet_ids=None, turn=None):
+    # On the game's first tick (turn 0) the engine freezes orbits during the
+    # launch tick, so a turn-0 fleet finds each orbiting planet one tick behind
+    # the lockstep assumption. Lag the predicted lead point and the swept-hit
+    # check by one phase to match the engine and avoid over-leading.
+    phase_offset = -1 if turn == 0 else 0
+
+    def lead_phase(t):
+        return max(0, t + phase_offset)
+
     target = planet_by_id[target_id]
     speed = fleet_speed(num_ships)
     launch_offset = source_radius + LAUNCH_CLEARANCE
@@ -209,7 +226,7 @@ def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
         checked_turns.add(t)
         target_pos = predicted_position(
             target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
-            t, comet_groups, comet_planet_ids,
+            lead_phase(t), comet_groups, comet_planet_ids,
         )
         if target_pos is None:
             return None
@@ -217,7 +234,7 @@ def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
         angle = _valid_aim_angle(
             from_x, from_y, source_radius, target_id, planet_by_id,
             orbiting_planet_ids, angular_velocity, num_ships, tx, ty, t + 2,
-            comet_groups, comet_planet_ids,
+            comet_groups, comet_planet_ids, phase_offset,
         )
         if angle is not None:
             return angle
@@ -231,20 +248,20 @@ def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id,
     window = AIM_TURN_WINDOW * 3 if target_id in orbiting_planet_ids else AIM_TURN_WINDOW
     start = max(1, t - window)
     stop  = t + window + 1
-    for turn in range(start, stop):
-        if turn in checked_turns:
+    for turn_idx in range(start, stop):
+        if turn_idx in checked_turns:
             continue
         target_pos = predicted_position(
             target_id, planet_by_id, orbiting_planet_ids, angular_velocity,
-            turn, comet_groups, comet_planet_ids,
+            lead_phase(turn_idx), comet_groups, comet_planet_ids,
         )
         if target_pos is None:
             continue
         tx, ty = target_pos
         angle = _valid_aim_angle(
             from_x, from_y, source_radius, target_id, planet_by_id,
-            orbiting_planet_ids, angular_velocity, num_ships, tx, ty, turn + 2,
-            comet_groups, comet_planet_ids,
+            orbiting_planet_ids, angular_velocity, num_ships, tx, ty, turn_idx + 2,
+            comet_groups, comet_planet_ids, phase_offset,
         )
         if angle is not None:
             return angle
