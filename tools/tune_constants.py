@@ -370,6 +370,141 @@ def _improvement_score(metrics, current_metrics):
     return score, improved, eligible
 
 
+def _rank_improvements(records, current_metrics):
+    """Records that are significant improvements vs current, best paired delta first."""
+    scored = []
+    for record in records:
+        score, improved, _eligible = _improvement_score(record["metrics"], current_metrics)
+        if improved:
+            scored.append((score, record))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [record for _score, record in scored]
+
+
+def _evaluate_split(records, split, args):
+    """Re-evaluate each record's overrides on a fresh split with its own reference.
+
+    Returns (entries, current_metrics). Each entry carries the paired stats and the
+    improvement decision for that record against this split's current reference.
+    """
+    seeds = SEED_SPLITS[split]
+    current = evaluate_overrides({}, seeds, args.baseline, args.debug, args.workers, args.turns)
+    reference = current.pop("per_game")
+    current["paired"] = None
+    entries = []
+    for record in records:
+        metrics = evaluate_overrides(
+            record["overrides"], seeds, args.baseline, args.debug, args.workers, args.turns
+        )
+        metrics["paired"] = _paired_stats(metrics.pop("per_game"), reference)
+        score, improved, eligible = _improvement_score(metrics, current)
+        entries.append({
+            "trial": record["trial"],
+            "overrides": record["overrides"],
+            "score": None if score == float("-inf") else round(score, 4),
+            "improved": improved,
+            "eligible": eligible,
+            "paired": metrics["paired"],
+            "objective": metrics["objective"],
+            "win_rate": metrics["win_rate"],
+            "stall_count": metrics["stall_count"],
+            "errors": metrics["errors"],
+        })
+    return entries, current
+
+
+def gate_candidates(payload, args):
+    """Confirm search winners on held-out splits to defeat winner's-curse overfitting.
+
+    Protocol: rank the search-split improvements, take the top-K, re-rank them on the
+    validation split (cull lucky candidates), then confirm the single validation
+    winner once on the holdout split. A candidate is only accepted if it is still a
+    significant, guardrail-clean improvement on holdout.
+    """
+    trials = payload["trials"]
+    current_search = next((t["metrics"] for t in trials if t.get("trial") == "current"), None)
+    candidates = [t for t in trials if t.get("trial") != "current"]
+    result = {
+        "top_k": args.top_k,
+        "search_split": args.split,
+        "tune_top": [],
+        "stages": [],
+        "accepted": None,
+        "note": None,
+    }
+    if current_search is None or not candidates:
+        result["note"] = "no candidates to gate"
+        return result
+
+    top = _rank_improvements(candidates, current_search)[: args.top_k]
+    result["tune_top"] = [t["trial"] for t in top]
+    if not top:
+        result["note"] = f"no candidate was a significant improvement on the {args.split} split"
+        return result
+
+    # Stage A: validation re-ranking of the top-K.
+    val_split = "validation" if args.split != "validation" else "tune"
+    val_entries, _ = _evaluate_split(top, val_split, args)
+    val_passed = sorted(
+        (e for e in val_entries if e["improved"]), key=lambda e: e["score"], reverse=True
+    )
+    result["stages"].append({
+        "split": val_split,
+        "candidates": val_entries,
+        "passed": [e["trial"] for e in val_passed],
+    })
+    if not val_passed:
+        result["note"] = f"no top-{args.top_k} candidate confirmed on {val_split}"
+        return result
+    winner = val_passed[0]
+
+    # Stage B: single-shot holdout confirmation of the validation winner.
+    hold_split = "holdout" if args.split != "holdout" else "validation"
+    hold_entries, _ = _evaluate_split([winner], hold_split, args)
+    entry = hold_entries[0]
+    result["stages"].append({
+        "split": hold_split,
+        "candidates": hold_entries,
+        "passed": [entry["trial"]] if entry["improved"] else [],
+    })
+    if entry["improved"]:
+        result["accepted"] = {
+            "trial": winner["trial"],
+            "overrides": winner["overrides"],
+            "validation": winner["paired"],
+            "holdout": entry["paired"],
+        }
+    else:
+        result["note"] = f"validation winner trial {winner['trial']} did not confirm on {hold_split}"
+    return result
+
+
+def _print_gating(gating):
+    print(f"  search-split top-{gating['top_k']}: {gating['tune_top']}")
+    for stage in gating["stages"]:
+        print(f"  [{stage['split']}] passed={stage['passed']}")
+        for entry in stage["candidates"]:
+            paired = entry["paired"]
+            mark = "*" if entry["improved"] else ("x" if not entry["eligible"] else " ")
+            print(
+                f"    trial={entry['trial']}{mark} "
+                f"delta={paired['win_rate_delta']:+.4f} net={paired['net']:+d} "
+                f"(+{paired['wins_gained']}/-{paired['wins_lost']}) "
+                f"ci=[{paired['ci_low']:+.4f},{paired['ci_high']:+.4f}] sig={paired['significant']}"
+            )
+    accepted = gating["accepted"]
+    if accepted:
+        hold = accepted["holdout"]
+        print(
+            f"  ACCEPTED trial={accepted['trial']} on holdout: "
+            f"delta={hold['win_rate_delta']:+.4f} ci=[{hold['ci_low']:+.4f},{hold['ci_high']:+.4f}] "
+            f"-> copy these overrides into constants.py"
+        )
+        print(f"  accepted overrides: {json.dumps(accepted['overrides'], sort_keys=True)}")
+    else:
+        print(f"  ACCEPTED none ({gating['note']})")
+
+
 def evaluate_overrides(overrides, seeds, baseline, debug=False, workers=None, turns=None):
     jobs = [
         (seed, new_is_p1, overrides, baseline, debug, turns)
@@ -634,6 +769,8 @@ def main():
     parser.add_argument("--turns", type=int, default=None)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--random-seed", type=int, default=1729)
+    parser.add_argument("--top-k", type=int, default=5, help="Top search-split candidates carried into holdout gating")
+    parser.add_argument("--skip-gate", action="store_true", help="Skip validation/holdout gating of search winners")
     parser.add_argument("--evaluate-overrides", help="Evaluate a JSON override file instead of searching")
     parser.add_argument("--output", default="tools/tuning_results/latest.json")
     args = parser.parse_args()
@@ -661,9 +798,15 @@ def main():
     else:
         payload = random_search(args)
 
+    if not args.skip_gate:
+        print(f"gating top-{args.top_k} search winners on held-out splits...")
+        gating = gate_candidates(payload, args)
+        payload["gating"] = gating
+        _print_gating(gating)
+
     _write_result(REPO_ROOT / args.output, payload)
     print(f"wrote {args.output}")
-    print("best:")
+    print("search best (on search split):")
     print(json.dumps(payload["best"], indent=2, sort_keys=True))
 
 
