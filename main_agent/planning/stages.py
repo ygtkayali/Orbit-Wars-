@@ -417,21 +417,22 @@ def _relay_next_hop(src, dest, gs, doomed):
 
 
 def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None,
-                           trace=None, planned_inbound=None):
-    """Press-only demand-pull attack relay.
+                           trace=None, planned_inbound=None, extra_postures=()):
+    """Demand-pull attack relay. Runs in press, plus any postures in `extra_postures`
+    (late stage passes "balanced" so contested late games can mass to crack targets).
 
-    A frontline planet that has a viable enemy target it cannot yet afford expresses
-    a demand = capture_need(target) - available - inbound_friendly. Backline planets
-    (no demand of their own) relay surplus toward each demander -- smallest demand
-    first -- via next-hop routing: each supplier sends to the closest planet that is
-    closer to the demander. Sends are sized to the demand and stop once it is met, so
-    ships consolidate to a capture threshold instead of trickling without a
-    requirement.
+    Each planet's demand = max(attack_need, defensive headroom): attack_need is
+    capture_need(nearest reachable enemy) - available - inbound; defensive headroom
+    tops it up to its required garrison. Backline planets (no demand of their own)
+    relay surplus toward each demander -- smallest demand first -- via next-hop
+    routing: each supplier sends to the closest planet that is closer to the
+    demander. Sends are sized to the demand and stop once it is met, so ships
+    consolidate to a capture threshold instead of trickling without a requirement.
     """
     intents = []
     doomed = doomed or set()
     planned_inbound = planned_inbound or {}
-    if posture.mode != "press" or not gs.enemy_planets:
+    if (posture.mode != "press" and posture.mode not in extra_postures) or not gs.enemy_planets:
         return intents
 
     def avail(planet):
@@ -541,7 +542,8 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed)))
+        planned_inbound=_planned_inbound(intents, committed),
+        extra_postures=("balanced",)))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,

@@ -71,7 +71,7 @@ def game_stage(gs):
     total_planets = [p for p in gs.planets if p.id not in gs.comet_planet_ids]
     owned_ratio   = len(gs.my_planets) / max(1, len(total_planets))
     prod_share    = _prod_share_vs_enemy(gs)
-    if gs.turn >= MID_END or owned_ratio >= 0.60 or prod_share >= 0.60:
+    if gs.turn >= MID_END or (gs.turn >= EARLY_END and (owned_ratio >= 0.60 or prod_share >= 0.60)):
         return "late"
     if gs.turn < EARLY_END and owned_ratio < 0.35:
         return "early"
