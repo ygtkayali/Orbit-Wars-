@@ -2,13 +2,14 @@ import math
 
 from ..constants import (
     FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
-    OFFENSIVE_FUNNEL_SEND_FRAC,
+    COOP_MAX_ETA,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
 from ..geometry import aim_angle, distance, intercept_travel_turns, travel_time
 from ..posture import combat_posture, game_stage
 from ..sources import build_source_contexts, source_reserve
+from .capture import capture_need, race_adjusted_garrison
 from ..trace import (
     _trace_sources,
     _trace_threats,
@@ -390,58 +391,103 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, tra
     return intents
 
 
-def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
-    """Press-only staging pass: backline planets feed surplus forward.
+def _relay_next_hop(src, dest, gs, doomed):
+    """Closest friendly planet strictly closer to `dest` than `src` is (possibly
+    `dest` itself) -- routes a relay one hop toward the demanding planet."""
+    src_to_dest = distance(src.x, src.y, dest.x, dest.y)
+    candidates = [
+        p for p in gs.my_planets
+        if p.id != src.id and p.id not in doomed
+        and distance(p.x, p.y, dest.x, dest.y) < src_to_dest
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda p: distance(src.x, src.y, p.x, p.y))
 
-    Receivers are orbiting (launch-capable) planets that are neither critical nor
-    doomed. Each source relays to its NEXT HOP -- the nearest forward receiver -- so
-    ships cascade toward the front in short hops rather than one long haul to the
-    most-forward planet (which a distant backline source often can't reach in eta).
+
+def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
+    """Press-only demand-pull attack relay.
+
+    A frontline planet that has a viable enemy target it cannot yet afford expresses
+    a demand = capture_need(target) - available - inbound_friendly. Backline planets
+    (no demand of their own) relay surplus toward each demander -- smallest demand
+    first -- via next-hop routing: each supplier sends to the closest planet that is
+    closer to the demander. Sends are sized to the demand and stop once it is met, so
+    ships consolidate to a capture threshold instead of trickling without a
+    requirement.
     """
     intents = []
     doomed = doomed or set()
     if posture.mode != "press" or not gs.enemy_planets:
         return intents
 
-    receivers = [
-        p for p in gs.my_planets
-        if (ctx := source_contexts.get(p.id)) is not None
-        and ctx.is_orbiting
-        and not ctx.is_critical
-        and p.id not in doomed
-    ]
-    if not receivers:
+    def avail(planet):
+        ctx = source_contexts.get(planet.id) if source_contexts else None
+        return planet.ships - committed.get(planet.id, 0) - source_reserve(planet, gs, view, ctx)
+
+    # Attack demand per planet: ships still needed to take its nearest reachable enemy.
+    demand = {}
+    for p in gs.my_planets:
+        if p.id in doomed:
+            continue
+        target = None
+        for enemy in gs.enemy_planets:
+            eta = intercept_travel_turns(
+                max(1, int(avail(p))), p.x, p.y, enemy.id,
+                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+            if eta > COOP_MAX_ETA:
+                continue
+            d = distance(p.x, p.y, enemy.x, enemy.y)
+            if target is None or d < target[1]:
+                target = (enemy, d, eta)
+        if target is None:
+            continue
+        enemy, _, eta = target
+        adj = race_adjusted_garrison(enemy, eta, gs.enemy_fleets, gs.planet_by_id,
+                                     gs.orbiting_planet_ids, gs.angular_velocity)
+        need = capture_need(enemy, eta, view.inbound_friendly, view.inbound_enemy,
+                            {}, 1.0, adj_garrison=adj)
+        dem = need - avail(p) - view.inbound_friendly.get(p.id, 0)
+        if dem > 0:
+            demand[p.id] = dem
+
+    if not demand:
         return intents
 
-    def _enemy_dist(planet):
-        return min(
-            distance(planet.x, planet.y, enemy.x, enemy.y)
-            for enemy in gs.enemy_planets
-        )
-
-    def pick_receiver(src, send):
-        src_enemy_dist = _enemy_dist(src)
-        forward_receivers = [
-            receiver for receiver in receivers
-            if _enemy_dist(receiver) < src_enemy_dist
-        ]
-        if not forward_receivers:
-            return None
-        return min(forward_receivers,
-                   key=lambda receiver: distance(src.x, src.y, receiver.x, receiver.y))
-
-    return _push_support_surplus(
-        gs, view, committed, source_contexts,
-        src_eligible=lambda src, ctx: not (
-            ctx is None or ctx.is_orbiting or ctx.is_threatened or ctx.is_critical),
-        send_frac=OFFENSIVE_FUNNEL_SEND_FRAC,
-        pick_receiver=pick_receiver,
-        travel_eta=lambda src, recv, send: intercept_travel_turns(
-            send, src.x, src.y, recv.id,
-            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity),
-        label="offensive funnel",
-        trace=trace,
-    )
+    planet_by_id = {p.id: p for p in gs.my_planets}
+    # Fund the planet closest to its threshold first (fastest conversion to a strike).
+    for did in sorted(demand, key=lambda pid: demand[pid]):
+        dest = planet_by_id[did]
+        remaining = demand[did]
+        suppliers = sorted(
+            (s for s in gs.my_planets
+             if s.id != did and s.id not in demand and s.id not in doomed and avail(s) > 0),
+            key=lambda s: distance(s.x, s.y, dest.x, dest.y))
+        for s in suppliers:
+            if remaining <= 0:
+                break
+            send = int(min(avail(s), remaining))
+            if send < MIN_SHIPS_REINFORCE:
+                continue
+            hop = _relay_next_hop(s, dest, gs, doomed)
+            if hop is None:
+                continue
+            if intercept_travel_turns(send, s.x, s.y, hop.id, gs.planet_by_id,
+                                      gs.orbiting_planet_ids, gs.angular_velocity) > FUNNEL_MAX_ETA:
+                continue
+            if aim_angle(s.x, s.y, s.radius, hop.id,
+                         gs.planet_by_id, gs.orbiting_planet_ids,
+                         gs.angular_velocity, send,
+                         gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+                continue
+            intents.append(Intent(s.id, hop.id, send, "reinforce"))
+            committed[s.id] = committed.get(s.id, 0) + send
+            remaining -= send
+            if trace is not None:
+                trace.append(
+                    f"  [attack relay #{s.id}->{hop.id}]: {send}"
+                    f" toward #{did} (demand left {max(0, int(remaining))})")
+    return intents
 
 
 def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None):
