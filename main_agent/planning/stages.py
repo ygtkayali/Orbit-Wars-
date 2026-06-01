@@ -85,15 +85,10 @@ def plan_assignments(gs, view, pending, trace=None):
 
 def _assignments_early(gs, view, pending, posture, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
-    intents, _, unfunded_salvageable = _defense_pass(
+    intents, _ = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
-    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
-        return intents
-    consolidate_enemy_only = posture.mode == "consolidate"
-    targets = gs.enemy_planets if consolidate_enemy_only else gs.neutral_planets + gs.enemy_planets
-    if consolidate_enemy_only and trace is not None:
-        trace.append("[consolidate] neutral expansion disabled")
+    targets = gs.neutral_planets + gs.enemy_planets
     intents.extend(source_first_assignments(gs, view, targets, "expand", 1.0,
                                             pending, committed, trace=trace, source_contexts=source_contexts))
     return intents
@@ -109,20 +104,10 @@ def _trace_consolidate_defense(posture, trace, planet, classification, funded, r
     )
 
 
-def _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
-    if posture.mode != "consolidate" or not unfunded_salvageable:
-        return False
-    if trace is not None:
-        planets = ",".join(f"#{planet_id}" for planet_id in sorted(unfunded_salvageable))
-        trace.append(f"[consolidate hold] unfunded salvageable threats={planets}")
-    return True
-
-
 def _defense_pass(gs, view, committed, posture, trace=None, source_contexts=None):
     intents = []
     doomed = set()
     abandoned = set()
-    unfunded_salvageable = set()
     planets = sorted(gs.my_planets, key=lambda p: _defense_priority(p, view))
     if trace is not None:
         active = [
@@ -203,7 +188,6 @@ def _defense_pass(gs, view, committed, posture, trace=None, source_contexts=None
                 _trace_consolidate_defense(
                     posture, trace, planet, "salvageable", False, "partially-funded", enemy_eta
                 )
-                unfunded_salvageable.add(planet.id)
                 intents.extend(trial_intents)
                 for src_id, send in trial_commits:
                     committed[src_id] += send
@@ -316,7 +300,7 @@ def _defense_pass(gs, view, committed, posture, trace=None, source_contexts=None
         for src in gs.my_planets:
             if src.id in abandoned:
                 committed[src.id] = max(committed.get(src.id, 0), src.ships)
-    return intents, doomed, unfunded_salvageable
+    return intents, doomed
 
 
 def _push_support_surplus(gs, view, committed, source_contexts,
@@ -458,7 +442,7 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents, doomed, unfunded_salvageable = _defense_pass(
+    intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
     if posture.mode != "consolidate":
@@ -466,8 +450,6 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
-    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
-        return intents
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
                                             pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
@@ -477,15 +459,13 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
 def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents, doomed, unfunded_salvageable = _defense_pass(
+    intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
     if posture.mode != "consolidate":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
-    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
-        return intents
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))

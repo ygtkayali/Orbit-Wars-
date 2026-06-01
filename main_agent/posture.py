@@ -116,28 +116,31 @@ def combat_posture(gs, view):
     if battle_royale is not None:
         return battle_royale
 
+    winning = prod_share >= FINISH_PROD_SHARE and (
+        ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
+    )
+    if winning or advantage >= FINISH_ADVANTAGE_SCORE:
+        reset_combat_posture_state()
+        return Posture("finish", True,  prod_share, ship_share, available_ratio, advantage)
+    if advantage >= PRESS_ADVANTAGE_SCORE:
+        reset_combat_posture_state()
+        return Posture("press",  False, prod_share, ship_share, available_ratio, advantage)
+
     if _consolidating:
         if advantage >= CONSOLIDATE_EXIT_ADVANTAGE:
             _consolidate_recovery_turns += 1
         else:
             _consolidate_recovery_turns = 0
         if _consolidate_recovery_turns < CONSOLIDATE_EXIT_TURNS:
-            return Posture("consolidate", True, prod_share, ship_share, available_ratio, advantage)
+            return Posture("consolidate", False, prod_share, ship_share, available_ratio, advantage)
         reset_combat_posture_state()
 
-    winning = prod_share >= FINISH_PROD_SHARE and (
-        ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
-    )
-    if winning or advantage >= FINISH_ADVANTAGE_SCORE:
-        return Posture("finish", True,  prod_share, ship_share, available_ratio, advantage)
-    if advantage >= PRESS_ADVANTAGE_SCORE:
-        return Posture("press",  False, prod_share, ship_share, available_ratio, advantage)
     if game_stage(gs) == "early" and not defensive_pressure(gs, view):
         return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
     if advantage <= DEFEND_ADVANTAGE_SCORE:
         _consolidating = True
         _consolidate_recovery_turns = 0
-        return Posture("consolidate", True,  prod_share, ship_share, available_ratio, advantage)
+        return Posture("consolidate", False,  prod_share, ship_share, available_ratio, advantage)
     return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
 
 
