@@ -391,8 +391,13 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, tra
 
 
 def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
-    """Press-only staging pass: safe backline planets feed forward attackers."""
-    from ..sources import SourceRole
+    """Press-only staging pass: backline planets feed surplus forward.
+
+    Receivers are orbiting (launch-capable) planets that are neither critical nor
+    doomed. Each source relays to its NEXT HOP -- the nearest forward receiver -- so
+    ships cascade toward the front in short hops rather than one long haul to the
+    most-forward planet (which a distant backline source often can't reach in eta).
+    """
     intents = []
     doomed = doomed or set()
     if posture.mode != "press" or not gs.enemy_planets:
@@ -400,9 +405,9 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
 
     receivers = [
         p for p in gs.my_planets
-        if source_contexts.get(p.id) is not None
-        and source_contexts[p.id].role == SourceRole.FRONT_ATTACKER
-        and not source_contexts[p.id].is_critical
+        if (ctx := source_contexts.get(p.id)) is not None
+        and ctx.is_orbiting
+        and not ctx.is_critical
         and p.id not in doomed
     ]
     if not receivers:
@@ -422,7 +427,8 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         ]
         if not forward_receivers:
             return None
-        return min(forward_receivers, key=_enemy_dist)
+        return min(forward_receivers,
+                   key=lambda receiver: distance(src.x, src.y, receiver.x, receiver.y))
 
     return _push_support_surplus(
         gs, view, committed, source_contexts,

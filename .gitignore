@@ -1,11 +1,9 @@
-__pycache__/
-main_agent/__pycache__
-main_agent/planning/__pycache__
+**/__pycache__/
 *.py[cod]
+
 Replays
 Reports
 trace*.txt
-main_agent/__pycache__
 tools/tuning_results/*
 tools/tuning_data
 tools/tuning_proposals
