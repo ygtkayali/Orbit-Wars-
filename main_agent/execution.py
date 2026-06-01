@@ -58,8 +58,7 @@ def intents_to_moves(intents, gs, pending, trace=None):
                     continue
         moves.append([intent.from_planet_id, angle, send])
         already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
-        pending.record(intent.target_planet_id, send, intent.eta,
-                       capture_attempt=intent.priority in ("expand", "attack"))
+        pending.record(intent.target_planet_id, send, intent.eta)
         if trace is not None:
             trace.append(
                 f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
@@ -89,8 +88,7 @@ def intents_to_moves(intents, gs, pending, trace=None):
             continue
         for intent, move, send in staged:
             moves.append(move)
-            pending.record(intent.target_planet_id, send, intent.eta,
-                           capture_attempt=intent.priority in ("expand", "attack"))
+            pending.record(intent.target_planet_id, send, intent.eta)
             if trace is not None:
                 trace.append(
                     f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
