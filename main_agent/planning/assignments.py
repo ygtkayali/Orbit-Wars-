@@ -1,7 +1,7 @@
 from ..buffering import buffered_send
 from ..geometry import aim_angle
 from ..posture import game_stage
-from ..scoring import biased_score, target_roi
+from ..scoring import biased_score, prospective_retention_need, target_roi
 from ..sources import source_reserve
 import math
 from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION, COOP_BUFFER_MULT, ATTACK_ROI_FLOOR
@@ -135,6 +135,7 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         src       = cand["src"]
         available = cand["available"]
         fi = {} if finish_mode else ctx.friendly_inbound
+        retention = prospective_retention_need(target, gs, view, stage)
 
         option = capture_option(target, src, available, fi, ctx.enemy_inbound,
                                 ctx.planned_support, enemy_awareness, gs)
@@ -149,12 +150,14 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
                 trace.append(
                     f"  [#{src.id}->{target.id}]: capture_option failed -> coop"
                     f" (avail={available:.0f}, score={score:.1f},"
+                    f" retain={retention} score-only, reason=capture,"
                     f" target_ships={target.ships}, target_prod={target.production}"
                     f"{bias_note})"
                 )
             continue
 
-        needed, travel_turns = option
+        needed, travel_turns, capture_needed = option
+        old_retention_blocked = needed + retention > available
         # Planner tracks two counters per source:
         #  - committed (+= needed): planning view, drives subsequent decisions.
         #  - exec_committed (+= send): execution view, caps the buffered send
@@ -183,7 +186,9 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         if trace is not None:
             roi_note = f" roi={best_key:.1f}" if use_roi else ""
             trace.append(
-                f"  [#{src.id}->{target.id}]: FIRE {send} (need={needed})"
+                f"  [#{src.id}->{target.id}]: FIRE {send}"
+                f" (capture={capture_needed}, retain={retention} score-only,"
+                f" need={needed}, old_retain_blocked={old_retention_blocked})"
                 f" (avail={available:.0f}, score={score:.1f},{roi_note}"
                 f" target_ships={target.ships}, target_prod={target.production}"
                 f"{bias_note})"
@@ -203,13 +208,17 @@ def _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
                 trace.append(f"  [coop #{target.id}]: skipped (group_cap=0 for stage={stage})")
             continue
         fi = {} if finish_mode else ctx.friendly_inbound
+        retention = prospective_retention_need(target, gs, view, stage)
         selected, slowest_eta = local_strike_group(target, gs, view, ctx.committed,
                                                     fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
                                                     max_group_size=group_cap,
                                                     source_contexts=source_contexts, stage=stage)
         if selected is None:
             if trace is not None:
-                trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
+                trace.append(
+                    f"  [coop #{target.id}]: no viable strike group"
+                    f" (cap={group_cap}, retain={retention} score-only)"
+                )
             continue
         # Buffer the group total once, distribute extra across members up to
         # remaining capacity. Avoids per-member compounding.
@@ -232,5 +241,5 @@ def _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
             trace.append(
                 f"  [coop #{target.id}]: FIRE group"
                 f" {[(src_obj.id, ships) for src_obj, ships in selected]}"
-                f" total={sum(ships for _, ships in selected)}"
+                f" total={sum(ships for _, ships in selected)} retain={retention} score-only"
             )

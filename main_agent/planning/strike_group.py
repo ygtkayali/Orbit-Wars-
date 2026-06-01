@@ -89,14 +89,18 @@ def _staggered_capture_ok(target, allocation, gs, friendly_inbound,
     garrison -= _target_help(target.id, friendly_inbound, planned_support)
     regen = target.production if target.owner != -1 else 0
     captured = garrison < 0
+    if captured:
+        garrison = -garrison
     prev = first_eta
     for eta, ships in waves:
-        if captured:
-            break
         garrison += regen * (eta - prev)
-        garrison -= ships
-        if garrison < 0:
-            captured = True
+        if captured:
+            garrison += ships
+        else:
+            garrison -= ships
+            if garrison < 0:
+                captured = True
+                garrison = -garrison
         prev = eta
     return captured
 
@@ -211,9 +215,10 @@ def local_strike_group(target, gs, view, committed,
             )
             adj = race_adjusted_garrison(target, slowest_turns, gs.enemy_fleets, gs.planet_by_id,
                                          gs.orbiting_planet_ids, gs.angular_velocity)
-            needed = capture_need(target, slowest_turns, friendly_inbound, enemy_inbound,
-                                  planned_support, enemy_awareness, adj)
-            if needed <= 0:
+            capture_needed = capture_need(target, slowest_turns, friendly_inbound, enemy_inbound,
+                                          planned_support, enemy_awareness, adj)
+            needed = capture_needed
+            if capture_needed <= 0:
                 continue
             total_available = sum(available for _, available, _ in group)
             if total_available < needed:

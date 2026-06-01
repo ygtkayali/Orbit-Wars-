@@ -74,15 +74,16 @@ def capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_
 
 def capture_option(target, src, available, friendly_inbound, enemy_inbound,
                    planned_support, enemy_awareness, gs):
-    """Returns (needed_ships, travel_turns) if capture is feasible, else None."""
+    """Returns (total_needed, travel_turns, capture_needed) if feasible."""
     travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
                                           gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
     adj = race_adjusted_garrison(target, travel_turns, gs.enemy_fleets, gs.planet_by_id,
                                  gs.orbiting_planet_ids, gs.angular_velocity)
-    needed = capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support,
-                          enemy_awareness, adj)
-    if needed == 0:
+    capture_needed = capture_need(target, travel_turns, friendly_inbound, enemy_inbound,
+                                  planned_support, enemy_awareness, adj)
+    if capture_needed == 0:
         return None
+    needed = capture_needed
     for _ in range(8):
         if needed > available:
             return None
@@ -90,11 +91,14 @@ def capture_option(target, src, available, friendly_inbound, enemy_inbound,
                                               gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
         adj = race_adjusted_garrison(target, travel_turns, gs.enemy_fleets, gs.planet_by_id,
                                      gs.orbiting_planet_ids, gs.angular_velocity)
-        updated = capture_need(target, travel_turns, friendly_inbound, enemy_inbound, planned_support,
-                               enemy_awareness, adj)
+        updated_capture = capture_need(target, travel_turns, friendly_inbound, enemy_inbound,
+                                       planned_support, enemy_awareness, adj)
+        updated = updated_capture
         if updated == needed:
+            capture_needed = updated_capture
             break
+        capture_needed = updated_capture
         needed = updated
     if needed > available:
         return None
-    return needed, travel_turns
+    return needed, travel_turns, capture_needed

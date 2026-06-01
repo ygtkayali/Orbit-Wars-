@@ -1,6 +1,10 @@
 import math
 
-from .analysis import closing_threat_to
+from .analysis import (
+    closing_threat_to,
+    compute_danger_zone_strength,
+    compute_exposure_pressure,
+)
 from .constants import *
 from .geometry import distance, intercept_travel_turns
 from .sources import SourceRole
@@ -158,6 +162,26 @@ def biased_score(target, src, available, gs, view, stage, src_ctx):
     return score, neutral_note + weak_note + battle_note + role_note
 
 
+def prospective_retention_need(target, gs, view, stage):
+    """Extra ships a mid/late enemy capture should carry to survive its weak turn."""
+    if stage == "early" or target.owner == -1:
+        return 0
+    remaining_enemies = [p for p in gs.enemy_planets if p.id != target.id]
+    exposure = compute_exposure_pressure(
+        target, remaining_enemies, gs.planet_by_id,
+        gs.orbiting_planet_ids, gs.angular_velocity,
+    )
+    danger = compute_danger_zone_strength(
+        target, remaining_enemies, gs.planet_by_id,
+        gs.orbiting_planet_ids, gs.angular_velocity,
+    )
+    security = view.target_security.get(target.id, 0.5)
+    security_scale = 1.0 + FOOTHOLD_SECURITY_MULT * max(0.0, 0.5 - security)
+    reserve = (FOOTHOLD_EXPOSURE_MULT * exposure
+               + FOOTHOLD_DANGER_MULT * danger) * security_scale
+    return min(FOOTHOLD_RETENTION_CAP, math.ceil(reserve))
+
+
 def target_roi(target, src, available, gs, view, stage, planned_support):
     """Per-ship expected return of capturing `target` from `src`.
 
@@ -176,5 +200,7 @@ def target_roi(target, src, available, gs, view, stage, planned_support):
     if target.owner == -1:
         needed_proxy = max(1, target.ships + 1 - friendly_help)
         return (target.production * useful_turns) / needed_proxy
-    needed_proxy = max(1, target.ships + target.production * travel_turns + 1 - friendly_help)
+    retention = prospective_retention_need(target, gs, view, stage)
+    needed_proxy = max(1, target.ships + target.production * travel_turns + 1
+                       + retention - friendly_help)
     return (2 * target.production * useful_turns) / needed_proxy

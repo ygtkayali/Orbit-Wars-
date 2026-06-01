@@ -77,6 +77,10 @@ COUNTER_ATTACK_RADIUS     = 24  # fleet within this distance of an enemy planet 
 COUNTER_ATTACK_FACTOR     = 1.3  # score multiplier for recently-depleted enemy planets
 SMOTHER_COST_DISCOUNT     = 0.5  # garrison-cost multiplier (<1) for enemy planets within DANGER_ZONE_RADIUS of my territory — smother cheap backline footholds
 ATTACK_ROI_FLOOR          = 8.0  # mid/late solo: hold ships instead of firing when the best remaining target_roi is below this. PLACEHOLDER — calibrate with the constant tuner using the roi= values now logged on fire/hold (ROI shrinks late-game, so a fixed floor is phase-fragile)
+FOOTHOLD_EXPOSURE_MULT    = 0.5  # carry ships after capture when nearby enemy planets can collapse on the new foothold
+FOOTHOLD_DANGER_MULT      = 0.15 # current enemy garrison inside the foothold danger zone contributes a smaller retention reserve
+FOOTHOLD_SECURITY_MULT    = 1.0  # low-security targets scale retention reserve upward
+FOOTHOLD_RETENTION_CAP    = 40   # keep prospective retention conservative; later support can reinforce successful captures
 
 # Four-player / battle royale posture and score modifiers.
 BR_POSTURE_MIN_TURN = 80
@@ -179,6 +183,10 @@ TUNING_BATCHES = {
         "COUNTER_ATTACK_FACTOR",
         "SMOTHER_COST_DISCOUNT",
         "ATTACK_ROI_FLOOR",
+        "FOOTHOLD_EXPOSURE_MULT",
+        "FOOTHOLD_DANGER_MULT",
+        "FOOTHOLD_SECURITY_MULT",
+        "FOOTHOLD_RETENTION_CAP",
     ),
     "battle_royale": (
         "BR_POSTURE_MIN_TURN",
