@@ -73,7 +73,7 @@ def plan_assignments(gs, view, pending, trace=None):
 
 def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
-    intents = _defense_pass(gs, view, committed, trace, source_contexts)
+    intents, _ = _defense_pass(gs, view, committed, trace, source_contexts)
     targets = gs.neutral_planets + gs.enemy_planets
     intents.extend(source_first_assignments(gs, view, targets, "expand", 1.0,
                                             pending, committed, trace=trace, source_contexts=source_contexts))
@@ -261,21 +261,30 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
         for src in gs.my_planets:
             if src.id in abandoned:
                 committed[src.id] = max(committed.get(src.id, 0), src.ships)
-    return intents
+    return intents, doomed
 
 
-def _funnel_pass(gs, view, committed, source_contexts, posture, trace=None):
+def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
     """Proactive support pass: backline SUPPORT planets push surplus ships
     toward frontline FRONT_DEFENDER / LOCAL_DEFENDER planets."""
     from ..sources import SourceRole
     intents = []
+    doomed = doomed or set()
 
-    receivers = [
-        p for p in gs.my_planets
-        if source_contexts.get(p.id) is not None
-        and source_contexts[p.id].role in (SourceRole.FRONT_DEFENDER, SourceRole.LOCAL_DEFENDER)
-        and not source_contexts[p.id].is_critical
-    ]
+    receivers = []
+    for planet in gs.my_planets:
+        ctx = source_contexts.get(planet.id)
+        if (
+            ctx is None
+            or ctx.role not in (SourceRole.FRONT_DEFENDER, SourceRole.LOCAL_DEFENDER)
+            or ctx.is_critical
+        ):
+            continue
+        if planet.id in doomed:
+            if trace is not None:
+                trace.append(f"  [funnel receiver #{planet.id}]: SKIP doomed")
+            continue
+        receivers.append(planet)
     if not receivers:
         return intents
 
@@ -316,9 +325,9 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents = _defense_pass(gs, view, committed, trace, source_contexts)
+    intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
-        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
+        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
@@ -330,9 +339,9 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
 def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents = _defense_pass(gs, view, committed, trace, source_contexts)
+    intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
-        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, trace))
+        intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
