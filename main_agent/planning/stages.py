@@ -38,6 +38,19 @@ def _reinforcement_send(src, target, needed, available, deadline, gs):
     return None
 
 
+def _defense_priority(planet, view):
+    threat, threat_eta = view.threat[planet.id]
+    net_threat = threat - view.inbound_friendly[planet.id]
+    if net_threat > 0:
+        return (0, threat_eta, -planet.production, net_threat, planet.id)
+
+    gap, gap_eta = view.future_gap[planet.id]
+    if gap > 0:
+        return (1, gap_eta, -planet.production, gap, planet.id)
+
+    return (2, float("inf"), -planet.production, 0, planet.id)
+
+
 def plan_assignments(gs, view, pending, trace=None):
     posture = combat_posture(gs, view)
     stage   = game_stage(gs)
@@ -71,7 +84,17 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
     intents = []
     doomed = set()
     abandoned = set()
-    for planet in gs.my_planets:
+    planets = sorted(gs.my_planets, key=lambda p: _defense_priority(p, view))
+    if trace is not None:
+        active = [
+            f"#{planet.id}:{'immediate' if priority[0] == 0 else 'future'}"
+            f"(eta={priority[1]},need={priority[3]:.0f},prod={planet.production})"
+            for planet in planets
+            if (priority := _defense_priority(planet, view))[0] < 2
+        ]
+        if active:
+            trace.append(f"[defense order] {', '.join(active)}")
+    for planet in planets:
         tl, enemy_eta = view.threat[planet.id]
         already = view.inbound_friendly[planet.id]
         net = tl - already
