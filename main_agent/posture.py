@@ -3,6 +3,12 @@ from dataclasses import dataclass
 from .constants import *
 from .sources import source_reserve
 
+CONSOLIDATE_EXIT_ADVANTAGE = 0.48
+CONSOLIDATE_EXIT_TURNS = 3
+
+_consolidating = False
+_consolidate_recovery_turns = 0
+
 
 @dataclass
 class Posture:
@@ -12,6 +18,12 @@ class Posture:
     ship_share: float
     available_ratio: float
     advantage: float
+
+
+def reset_combat_posture_state():
+    global _consolidating, _consolidate_recovery_turns
+    _consolidating = False
+    _consolidate_recovery_turns = 0
 
 
 def _my_prod_ratio(gs):
@@ -96,12 +108,22 @@ def _battle_royale_posture(gs, view, prod_share, ship_share, available_ratio, ad
 
 
 def combat_posture(gs, view):
+    global _consolidating, _consolidate_recovery_turns
     prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs, view)
     battle_royale = _battle_royale_posture(
         gs, view, prod_share, ship_share, available_ratio, advantage
     )
     if battle_royale is not None:
         return battle_royale
+
+    if _consolidating:
+        if advantage >= CONSOLIDATE_EXIT_ADVANTAGE:
+            _consolidate_recovery_turns += 1
+        else:
+            _consolidate_recovery_turns = 0
+        if _consolidate_recovery_turns < CONSOLIDATE_EXIT_TURNS:
+            return Posture("consolidate", True, prod_share, ship_share, available_ratio, advantage)
+        reset_combat_posture_state()
 
     winning = prod_share >= FINISH_PROD_SHARE and (
         ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
@@ -113,7 +135,9 @@ def combat_posture(gs, view):
     if game_stage(gs) == "early" and not defensive_pressure(gs, view):
         return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
     if advantage <= DEFEND_ADVANTAGE_SCORE:
-        return Posture("defend", True,  prod_share, ship_share, available_ratio, advantage)
+        _consolidating = True
+        _consolidate_recovery_turns = 0
+        return Posture("consolidate", True,  prod_share, ship_share, available_ratio, advantage)
     return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
 
 

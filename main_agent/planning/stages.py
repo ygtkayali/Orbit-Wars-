@@ -9,7 +9,12 @@ from ..constants import (
 from ..geometry import aim_angle, distance, intercept_travel_turns, travel_time
 from ..posture import combat_posture, game_stage
 from ..sources import build_source_contexts, source_reserve
-from ..trace import _trace_sources, _trace_threats
+from ..trace import (
+    _trace_sources,
+    _trace_threats,
+    trace_intent_context,
+    trace_posture_transition,
+)
 from .assignments import source_first_assignments
 from .types import Intent
 
@@ -65,26 +70,59 @@ def plan_assignments(gs, view, pending, trace=None):
             f" my={len(gs.my_planets)}p enemy={len(gs.enemy_planets)}p"
             f" neutral={len(gs.neutral_planets)}p"
         )
+        trace_posture_transition(posture, trace)
         _trace_threats(gs, view, trace)
         _trace_sources(source_contexts, trace)
-    if stage == "early": return _assignments_early(gs, view, pending, trace, source_contexts)
-    if stage == "mid":   return _assignments_mid(gs, view, pending, posture, trace, source_contexts)
-    return _assignments_late(gs, view, pending, posture, trace, source_contexts)
+    if stage == "early":
+        intents = _assignments_early(gs, view, pending, posture, trace, source_contexts)
+    elif stage == "mid":
+        intents = _assignments_mid(gs, view, pending, posture, trace, source_contexts)
+    else:
+        intents = _assignments_late(gs, view, pending, posture, trace, source_contexts)
+    trace_intent_context(intents, gs, posture, trace)
+    return intents
 
 
-def _assignments_early(gs, view, pending, trace=None, source_contexts=None):
+def _assignments_early(gs, view, pending, posture, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
-    intents, _ = _defense_pass(gs, view, committed, trace, source_contexts)
-    targets = gs.neutral_planets + gs.enemy_planets
+    intents, _, unfunded_salvageable = _defense_pass(
+        gs, view, committed, posture, trace, source_contexts
+    )
+    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
+        return intents
+    consolidate_enemy_only = posture.mode == "consolidate"
+    targets = gs.enemy_planets if consolidate_enemy_only else gs.neutral_planets + gs.enemy_planets
+    if consolidate_enemy_only and trace is not None:
+        trace.append("[consolidate] neutral expansion disabled")
     intents.extend(source_first_assignments(gs, view, targets, "expand", 1.0,
                                             pending, committed, trace=trace, source_contexts=source_contexts))
     return intents
 
 
-def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
+def _trace_consolidate_defense(posture, trace, planet, classification, funded, reason, eta):
+    if posture.mode != "consolidate" or trace is None:
+        return
+    trace.append(
+        f"[consolidate defense] #{planet.id}"
+        f" class={classification} funded={funded}"
+        f" prod={planet.production} eta={eta} reason={reason}"
+    )
+
+
+def _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
+    if posture.mode != "consolidate" or not unfunded_salvageable:
+        return False
+    if trace is not None:
+        planets = ",".join(f"#{planet_id}" for planet_id in sorted(unfunded_salvageable))
+        trace.append(f"[consolidate hold] unfunded salvageable threats={planets}")
+    return True
+
+
+def _defense_pass(gs, view, committed, posture, trace=None, source_contexts=None):
     intents = []
     doomed = set()
     abandoned = set()
+    unfunded_salvageable = set()
     planets = sorted(gs.my_planets, key=lambda p: _defense_priority(p, view))
     if trace is not None:
         active = [
@@ -102,6 +140,9 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
         if net > 0:
             needed = int(net) + 1
             if planet.production == 0 or needed > planet.production * gs.turns_remaining:
+                _trace_consolidate_defense(
+                    posture, trace, planet, "doomed", False, "not-worth-saving", enemy_eta
+                )
                 if enemy_eta <= FUTURE_THREAT_HORIZON:
                     abandoned.add(planet.id)
                 if planet.id in abandoned and enemy_eta <= DOOMED_THREAT_WINDOW:
@@ -139,17 +180,30 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
                 needed -= send
                 sent_total += send
             if needed <= 0:
+                _trace_consolidate_defense(
+                    posture, trace, planet, "salvageable", True, "fully-funded", enemy_eta
+                )
                 intents.extend(trial_intents)
                 for src_id, send in trial_commits:
                     committed[src_id] += send
             elif enemy_eta <= DOOMED_THREAT_WINDOW:
+                _trace_consolidate_defense(
+                    posture, trace, planet, "doomed", False, "no-full-save", enemy_eta
+                )
                 abandoned.add(planet.id)
                 doomed.add(planet.id)
                 sent_total = 0
             elif enemy_eta <= FUTURE_THREAT_HORIZON:
+                _trace_consolidate_defense(
+                    posture, trace, planet, "doomed", False, "no-full-save", enemy_eta
+                )
                 abandoned.add(planet.id)
                 sent_total = 0
             else:
+                _trace_consolidate_defense(
+                    posture, trace, planet, "salvageable", False, "partially-funded", enemy_eta
+                )
+                unfunded_salvageable.add(planet.id)
                 intents.extend(trial_intents)
                 for src_id, send in trial_commits:
                     committed[src_id] += send
@@ -262,7 +316,7 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
         for src in gs.my_planets:
             if src.id in abandoned:
                 committed[src.id] = max(committed.get(src.id, 0), src.ships)
-    return intents, doomed
+    return intents, doomed, unfunded_salvageable
 
 
 def _push_support_surplus(gs, view, committed, source_contexts,
@@ -404,12 +458,16 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
-    if posture.mode != "defend":
+    intents, doomed, unfunded_salvageable = _defense_pass(
+        gs, view, committed, posture, trace, source_contexts
+    )
+    if posture.mode != "consolidate":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
+    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
+        return intents
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
                                             pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))
@@ -419,11 +477,15 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
 def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
-    intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
-    if posture.mode != "defend":
+    intents, doomed, unfunded_salvageable = _defense_pass(
+        gs, view, committed, posture, trace, source_contexts
+    )
+    if posture.mode != "consolidate":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
+    if _hold_consolidate_counterattacks(posture, unfunded_salvageable, trace):
+        return intents
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
                                             trace=trace, source_contexts=source_contexts))

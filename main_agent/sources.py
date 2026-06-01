@@ -104,7 +104,7 @@ def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):
                              ("reinforce", "expand", "attack"),
                              False, False, False, False, security, 0.0,
                              "safe back source near exposed orbiting front")
-    if stage == "early" and posture.mode != "defend":
+    if stage == "early" and posture.mode != "consolidate":
         return SourceContext(src.id, SourceRole.EXPANDER,
                              ("expand", "attack"),
                              is_orbiting, False, False, False, security, 0.0,

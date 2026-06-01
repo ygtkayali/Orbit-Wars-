@@ -2,6 +2,50 @@ import sys
 
 
 DEBUG_TRACE = True
+_last_posture = None
+
+
+def reset_trace_state():
+    global _last_posture
+    _last_posture = None
+
+
+def trace_posture_transition(posture, trace):
+    global _last_posture
+    if trace is None:
+        return
+    if posture.mode != _last_posture:
+        previous = _last_posture or "start"
+        trace.append(
+            f"[posture] {previous} -> {posture.mode}"
+            f" reason=advantage value={posture.advantage:.2f}"
+            f" prod_share={posture.prod_share:.2f}"
+            f" ship_share={posture.ship_share:.2f}"
+            f" available_ratio={posture.available_ratio:.2f}"
+        )
+        _last_posture = posture.mode
+
+
+def trace_intent_context(intents, gs, posture, trace):
+    if trace is None:
+        return
+    for intent in intents:
+        target = gs.planet_by_id.get(intent.target_planet_id)
+        if target is None:
+            target_owner = "missing"
+        elif target.owner == -1:
+            target_owner = "neutral"
+        elif target.owner == gs.player:
+            target_owner = "friendly"
+        else:
+            target_owner = "enemy"
+        trace.append(
+            f"[intent] priority={intent.priority}"
+            f" #{intent.from_planet_id}->{intent.target_planet_id}"
+            f" ships={intent.num_ships}"
+            f" target_owner={target_owner}"
+            f" posture={posture.mode}"
+        )
 
 
 def _trace_sources(source_contexts, trace):

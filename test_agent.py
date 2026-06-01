@@ -136,6 +136,13 @@ def _reset_agent_state(module):
     _reset_pending_from_agent_fn(agent_fn)
     globals_ = getattr(agent_fn, "__globals__", {}) if agent_fn is not None else {}
     _reset_pending_from_agent_fn(globals_.get("_agent"))
+    try:
+        from main_agent.posture import reset_combat_posture_state
+        from main_agent.trace import reset_trace_state
+        reset_combat_posture_state()
+        reset_trace_state()
+    except ImportError:
+        pass
 
 
 def _configure_agent_module(module, shot_threshold=None):
