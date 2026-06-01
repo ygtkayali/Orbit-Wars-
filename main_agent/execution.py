@@ -1,10 +1,15 @@
 """Pure pass-through: planner already baked buffering into Intent.num_ships."""
+from collections import Counter
+
 from .geometry import aim_angle
 
 
 def intents_to_moves(intents, gs, pending, trace=None):
     moves, already_committed = [], {}
     coop_staging = {}
+    coop_planned_members = Counter(
+        intent.group_id for intent in intents if intent.group_id is not None
+    )
     for intent in intents:
         src = gs.planet_by_id.get(intent.from_planet_id)
         if src is None:
@@ -60,6 +65,16 @@ def intents_to_moves(intents, gs, pending, trace=None):
                 f" MOVE {send} (priority={intent.priority})"
             )
     for gid, staged in coop_staging.items():
+        if len(staged) != coop_planned_members[gid]:
+            if trace is not None:
+                for intent, _, send in staged:
+                    trace.append(
+                        f"[exec] #{intent.from_planet_id}->{intent.target_planet_id}:"
+                        f" DROPPED incomplete coop group"
+                        f" (send={send}, staged_members={len(staged)},"
+                        f" planned_members={coop_planned_members[gid]})"
+                    )
+            continue
         total_send = sum(s for _, _, s in staged)
         target_planet = gs.planet_by_id.get(staged[0][0].target_planet_id)
         if target_planet is not None and total_send <= target_planet.ships:

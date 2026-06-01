@@ -2,6 +2,7 @@ import math
 
 from ..constants import (
     FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
+    OFFENSIVE_FUNNEL_SEND_FRAC,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
@@ -321,6 +322,87 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, tra
     return intents
 
 
+def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
+    """Press-only staging pass: safe backline planets feed forward attackers."""
+    from ..sources import SourceRole
+    intents = []
+    doomed = doomed or set()
+    if posture.mode != "press" or not gs.enemy_planets:
+        return intents
+
+    receivers = [
+        p for p in gs.my_planets
+        if source_contexts.get(p.id) is not None
+        and source_contexts[p.id].role == SourceRole.FRONT_ATTACKER
+        and not source_contexts[p.id].is_critical
+        and p.id not in doomed
+    ]
+    if not receivers:
+        return intents
+
+    for src in gs.my_planets:
+        src_ctx = source_contexts.get(src.id)
+        if (
+            src_ctx is None
+            or src_ctx.is_orbiting
+            or src_ctx.is_threatened
+            or src_ctx.is_critical
+        ):
+            continue
+        reserve = source_reserve(src, gs, view, src_ctx)
+        surplus = src.ships - committed.get(src.id, 0) - reserve
+        send = int(surplus * OFFENSIVE_FUNNEL_SEND_FRAC)
+        if send < FUNNEL_MIN_SEND:
+            continue
+
+        src_enemy_dist = min(
+            distance(src.x, src.y, enemy.x, enemy.y)
+            for enemy in gs.enemy_planets
+        )
+        forward_receivers = [
+            receiver for receiver in receivers
+            if min(
+                distance(receiver.x, receiver.y, enemy.x, enemy.y)
+                for enemy in gs.enemy_planets
+            ) < src_enemy_dist
+        ]
+        if not forward_receivers:
+            continue
+        nearest = min(
+            forward_receivers,
+            key=lambda receiver: min(
+                distance(receiver.x, receiver.y, enemy.x, enemy.y)
+                for enemy in gs.enemy_planets
+            ),
+        )
+        tt = intercept_travel_turns(
+            send, src.x, src.y, nearest.id,
+            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
+        )
+        if tt > FUNNEL_MAX_ETA:
+            continue
+        if aim_angle(src.x, src.y, src.radius, nearest.id,
+                     gs.planet_by_id, gs.orbiting_planet_ids,
+                     gs.angular_velocity, send,
+                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+            if trace is not None:
+                trace.append(
+                    f"  [offensive funnel #{src.id}->{nearest.id}]:"
+                    f" SKIP aim_angle failed (send={send})"
+                )
+            continue
+
+        intents.append(Intent(src.id, nearest.id, send, "reinforce"))
+        committed[src.id] = committed.get(src.id, 0) + send
+        if trace is not None:
+            trace.append(
+                f"  [offensive funnel #{src.id}->{nearest.id}]:"
+                f" PUSH {send} (surplus={surplus:.0f})"
+            )
+
+    return intents
+
+
 def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None):
     enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
@@ -328,6 +410,7 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
@@ -342,6 +425,7 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
