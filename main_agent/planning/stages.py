@@ -5,9 +5,12 @@ from ..constants import (
     OFFENSIVE_FUNNEL_SEND_FRAC,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
+    RECENT_FOOTHOLD_WINDOW,
+    FOOTHOLD_MIN_SEND,
 )
 from ..geometry import aim_angle, distance, intercept_travel_turns, travel_time
 from ..posture import combat_posture, game_stage
+from ..scoring import prospective_retention_need
 from ..sources import build_source_contexts, source_reserve
 from ..trace import _trace_sources, _trace_threats
 from .assignments import source_first_assignments
@@ -265,11 +268,57 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
     return intents, doomed
 
 
+def _push_support_surplus(gs, view, committed, source_contexts,
+                          src_eligible, send_frac, pick_receiver,
+                          travel_eta, label, trace=None):
+    """Shared skeleton for SUPPORT-surplus routing passes.
+
+    Iterate eligible sources, size a fractional surplus send, pick a receiver,
+    gate on travel eta + aim feasibility, and push. Callers supply the source
+    eligibility test, send fraction, receiver-selection strategy, travel-time
+    function, and trace label.
+    """
+    intents = []
+    for src in gs.my_planets:
+        src_ctx = source_contexts.get(src.id)
+        if not src_eligible(src, src_ctx):
+            continue
+        reserve = source_reserve(src, gs, view, src_ctx)
+        surplus = src.ships - committed.get(src.id, 0) - reserve
+        send = int(surplus * send_frac)
+        if send < FUNNEL_MIN_SEND:
+            continue
+
+        receiver = pick_receiver(src, send)
+        if receiver is None:
+            continue
+        if travel_eta(src, receiver, send) > FUNNEL_MAX_ETA:
+            continue
+        if aim_angle(src.x, src.y, src.radius, receiver.id,
+                     gs.planet_by_id, gs.orbiting_planet_ids,
+                     gs.angular_velocity, send,
+                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+            if trace is not None:
+                trace.append(
+                    f"  [{label} #{src.id}->{receiver.id}]: SKIP aim_angle failed"
+                    f" (send={send})"
+                )
+            continue
+
+        intents.append(Intent(src.id, receiver.id, send, "reinforce"))
+        committed[src.id] = committed.get(src.id, 0) + send
+        if trace is not None:
+            trace.append(
+                f"  [{label} #{src.id}->{receiver.id}]: PUSH {send}"
+                f" (surplus={surplus:.0f})"
+            )
+    return intents
+
+
 def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
     """Proactive support pass: backline SUPPORT planets push surplus ships
     toward frontline FRONT_DEFENDER / LOCAL_DEFENDER planets."""
     from ..sources import SourceRole
-    intents = []
     doomed = doomed or set()
 
     receivers = []
@@ -287,38 +336,92 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, tra
             continue
         receivers.append(planet)
     if not receivers:
-        return intents
+        return []
 
-    for src in gs.my_planets:
-        src_ctx = source_contexts.get(src.id)
-        if src_ctx is None or src_ctx.role != SourceRole.SUPPORT:
-            continue
-        reserve = source_reserve(src, gs, view, src_ctx)
-        surplus = src.ships - committed.get(src.id, 0) - reserve
-        send = int(surplus * FUNNEL_SEND_FRAC)
-        if send < FUNNEL_MIN_SEND:
-            continue
+    def pick_receiver(src, send):
+        return min(receivers, key=lambda p: distance(src.x, src.y, p.x, p.y))
 
-        nearest = min(receivers, key=lambda p: distance(src.x, src.y, p.x, p.y))
-        tt = travel_time(send, distance(src.x, src.y, nearest.x, nearest.y))
-        if tt > FUNNEL_MAX_ETA:
+    return _push_support_surplus(
+        gs, view, committed, source_contexts,
+        src_eligible=lambda src, ctx: ctx is not None and ctx.role == SourceRole.SUPPORT,
+        send_frac=FUNNEL_SEND_FRAC,
+        pick_receiver=pick_receiver,
+        travel_eta=lambda src, recv, send: travel_time(
+            send, distance(src.x, src.y, recv.x, recv.y)),
+        label="funnel",
+        trace=trace,
+    )
+
+    return intents
+
+
+def _recent_foothold_pass(gs, view, pending, committed, source_contexts,
+                          stage, existing_intents, doomed=None, trace=None):
+    """Use spare SUPPORT ships to fill retention shortfalls on recent captures."""
+    from ..sources import SourceRole
+    intents = []
+    doomed = doomed or set()
+    recent = pending.recent_footholds(gs, RECENT_FOOTHOLD_WINDOW)
+
+    receivers = []
+    for planet in gs.my_planets:
+        if planet.id not in recent or planet.id in doomed:
             continue
-        if aim_angle(src.x, src.y, src.radius, nearest.id,
-                     gs.planet_by_id, gs.orbiting_planet_ids,
-                     gs.angular_velocity, send,
-                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+        retain = prospective_retention_need(planet, gs, view, stage)
+        inbound = view.inbound_friendly[planet.id] + sum(
+            intent.num_ships for intent in existing_intents
+            if intent.target_planet_id == planet.id and intent.priority == "reinforce"
+        )
+        shortfall = max(0, retain - planet.ships - inbound)
+        if shortfall > 0:
+            receivers.append((planet, recent[planet.id], retain, shortfall, inbound))
+
+    receivers.sort(key=lambda item: (-item[3], item[1], -item[0].production))
+    for target, captured_turn, retain, shortfall, inbound in receivers:
+        sent_so_far = 0
+        for src in sorted(gs.my_planets,
+                          key=lambda p: distance(p.x, p.y, target.x, target.y)):
+            src_ctx = source_contexts.get(src.id)
+            if src.id == target.id or src_ctx is None or src_ctx.role != SourceRole.SUPPORT:
+                continue
+            reserve = source_reserve(src, gs, view, src_ctx)
+            available = int(src.ships - committed.get(src.id, 0) - reserve)
+            if available <= 0:
+                continue
+            eta = intercept_travel_turns(
+                min(available, shortfall), src.x, src.y, target.id,
+                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
+            )
+            if eta > FUNNEL_MAX_ETA:
+                continue
+            # Credit production the planet accrues before this fleet lands, so we
+            # only top up the residual need rather than the eta=0 upper bound.
+            need = max(0, retain - target.ships - inbound
+                       - int(target.production * eta) - sent_so_far)
+            if need <= 0:
+                break
+            send = min(available, need)
+            if send < FOOTHOLD_MIN_SEND:
+                continue
+            if aim_angle(src.x, src.y, src.radius, target.id,
+                         gs.planet_by_id, gs.orbiting_planet_ids,
+                         gs.angular_velocity, send,
+                         gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+                if trace is not None:
+                    trace.append(
+                        f"  [foothold #{src.id}->{target.id}]: SKIP aim_angle failed"
+                        f" (send={send})"
+                    )
+                continue
+            intents.append(Intent(src.id, target.id, send, "reinforce"))
+            committed[src.id] = committed.get(src.id, 0) + send
+            sent_so_far += send
             if trace is not None:
                 trace.append(
-                    f"  [funnel #{src.id}->{nearest.id}]: SKIP aim_angle failed"
-                    f" (send={send})"
+                    f"  [foothold #{src.id}->{target.id}]: PUSH {send}"
+                    f" (age={gs.turn - captured_turn}, retain={retain},"
+                    f" need={need}, eta={eta})"
                 )
-            continue
-
-        intents.append(Intent(src.id, nearest.id, send, "reinforce"))
-        committed[src.id] = committed.get(src.id, 0) + send
-        if trace is not None:
-            trace.append(f"  [funnel #{src.id}->{nearest.id}]: PUSH {send} (surplus={surplus:.0f})")
-
     return intents
 
 
@@ -340,67 +443,34 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
     if not receivers:
         return intents
 
-    for src in gs.my_planets:
-        src_ctx = source_contexts.get(src.id)
-        if (
-            src_ctx is None
-            or src_ctx.is_orbiting
-            or src_ctx.is_threatened
-            or src_ctx.is_critical
-        ):
-            continue
-        reserve = source_reserve(src, gs, view, src_ctx)
-        surplus = src.ships - committed.get(src.id, 0) - reserve
-        send = int(surplus * OFFENSIVE_FUNNEL_SEND_FRAC)
-        if send < FUNNEL_MIN_SEND:
-            continue
-
-        src_enemy_dist = min(
-            distance(src.x, src.y, enemy.x, enemy.y)
+    def _enemy_dist(planet):
+        return min(
+            distance(planet.x, planet.y, enemy.x, enemy.y)
             for enemy in gs.enemy_planets
         )
+
+    def pick_receiver(src, send):
+        src_enemy_dist = _enemy_dist(src)
         forward_receivers = [
             receiver for receiver in receivers
-            if min(
-                distance(receiver.x, receiver.y, enemy.x, enemy.y)
-                for enemy in gs.enemy_planets
-            ) < src_enemy_dist
+            if _enemy_dist(receiver) < src_enemy_dist
         ]
         if not forward_receivers:
-            continue
-        nearest = min(
-            forward_receivers,
-            key=lambda receiver: min(
-                distance(receiver.x, receiver.y, enemy.x, enemy.y)
-                for enemy in gs.enemy_planets
-            ),
-        )
-        tt = intercept_travel_turns(
-            send, src.x, src.y, nearest.id,
-            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
-        )
-        if tt > FUNNEL_MAX_ETA:
-            continue
-        if aim_angle(src.x, src.y, src.radius, nearest.id,
-                     gs.planet_by_id, gs.orbiting_planet_ids,
-                     gs.angular_velocity, send,
-                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
-            if trace is not None:
-                trace.append(
-                    f"  [offensive funnel #{src.id}->{nearest.id}]:"
-                    f" SKIP aim_angle failed (send={send})"
-                )
-            continue
+            return None
+        return min(forward_receivers, key=_enemy_dist)
 
-        intents.append(Intent(src.id, nearest.id, send, "reinforce"))
-        committed[src.id] = committed.get(src.id, 0) + send
-        if trace is not None:
-            trace.append(
-                f"  [offensive funnel #{src.id}->{nearest.id}]:"
-                f" PUSH {send} (surplus={surplus:.0f})"
-            )
-
-    return intents
+    return _push_support_surplus(
+        gs, view, committed, source_contexts,
+        src_eligible=lambda src, ctx: not (
+            ctx is None or ctx.is_orbiting or ctx.is_threatened or ctx.is_critical),
+        send_frac=OFFENSIVE_FUNNEL_SEND_FRAC,
+        pick_receiver=pick_receiver,
+        travel_eta=lambda src, recv, send: intercept_travel_turns(
+            send, src.x, src.y, recv.id,
+            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity),
+        label="offensive funnel",
+        trace=trace,
+    )
 
 
 def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None):
@@ -409,6 +479,9 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     targeted = set()
     intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
+        intents.extend(_recent_foothold_pass(
+            gs, view, pending, committed, source_contexts, "mid", intents, doomed, trace
+        ))
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 
@@ -424,6 +497,9 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     targeted = set()
     intents, doomed = _defense_pass(gs, view, committed, trace, source_contexts)
     if posture.mode != "defend":
+        intents.extend(_recent_foothold_pass(
+            gs, view, pending, committed, source_contexts, "late", intents, doomed, trace
+        ))
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
 

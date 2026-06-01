@@ -81,6 +81,8 @@ FOOTHOLD_EXPOSURE_MULT    = 0.5  # carry ships after capture when nearby enemy p
 FOOTHOLD_DANGER_MULT      = 0.15 # current enemy garrison inside the foothold danger zone contributes a smaller retention reserve
 FOOTHOLD_SECURITY_MULT    = 1.0  # low-security targets scale retention reserve upward
 FOOTHOLD_RETENTION_CAP    = 40   # keep prospective retention conservative; later support can reinforce successful captures
+RECENT_FOOTHOLD_WINDOW    = 10   # turns after capture where spare support ships may fill the retention shortfall
+FOOTHOLD_MIN_SEND         = 5    # skip foothold reinforcement fleets smaller than this (avoid slow 1-ship dribbles)
 
 # Four-player / battle royale posture and score modifiers.
 BR_POSTURE_MIN_TURN = 80
@@ -187,6 +189,8 @@ TUNING_BATCHES = {
         "FOOTHOLD_DANGER_MULT",
         "FOOTHOLD_SECURITY_MULT",
         "FOOTHOLD_RETENTION_CAP",
+        "RECENT_FOOTHOLD_WINDOW",
+        "FOOTHOLD_MIN_SEND",
     ),
     "battle_royale": (
         "BR_POSTURE_MIN_TURN",
