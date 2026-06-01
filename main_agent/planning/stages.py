@@ -1,9 +1,11 @@
+import math
+
 from ..constants import (
     FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
-from ..geometry import aim_angle, distance, travel_time
+from ..geometry import aim_angle, distance, intercept_travel_turns, travel_time
 from ..posture import combat_posture, game_stage
 from ..sources import build_source_contexts, source_reserve
 from ..trace import _trace_sources, _trace_threats
@@ -11,6 +13,29 @@ from .assignments import source_first_assignments
 from .types import Intent
 
 DOOMED_THREAT_WINDOW = 2
+
+
+def _reinforcement_send(src, target, needed, available, deadline, gs):
+    """Smallest executable reinforcement that reaches target by deadline."""
+    max_send = int(available)
+    base_send = min(max_send, math.ceil(needed))
+    if base_send <= 0 or (base_send < MIN_SHIPS_REINFORCE and base_send < needed):
+        return None
+
+    for send in range(base_send, max_send + 1):
+        eta = intercept_travel_turns(
+            send, src.x, src.y, target.id,
+            gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
+        )
+        if eta > deadline:
+            continue
+        if aim_angle(src.x, src.y, src.radius, target.id,
+                     gs.planet_by_id, gs.orbiting_planet_ids,
+                     gs.angular_velocity, send,
+                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+            continue
+        return send
+    return None
 
 
 def plan_assignments(gs, view, pending, trace=None):
@@ -83,12 +108,8 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
                 src_ctx = source_contexts.get(src.id) if source_contexts else None
                 reserve = source_reserve(src, gs, view, src_ctx)
                 available = src.ships - committed[src.id] - reserve
-                send = min(available, needed)
-                if send <= 0: continue
-                if send < MIN_SHIPS_REINFORCE and send < needed: continue
-                dist = distance(src.x, src.y, planet.x, planet.y)
-                if travel_time(send, dist) > enemy_eta:
-                    break
+                send = _reinforcement_send(src, planet, needed, available, enemy_eta, gs)
+                if send is None: continue
                 trial_intents.append(Intent(src.id, planet.id, send, "reinforce"))
                 trial_commits.append((src.id, send))
                 needed -= send
@@ -166,12 +187,8 @@ def _defense_pass(gs, view, committed, trace=None, source_contexts=None):
             src_ctx = source_contexts.get(src.id) if source_contexts else None
             reserve = source_reserve(src, gs, view, src_ctx)
             available = src.ships - committed[src.id] - reserve
-            send = min(available, needed)
-            if send <= 0: continue
-            if send < MIN_SHIPS_REINFORCE and send < needed: continue
-            dist = distance(src.x, src.y, planet.x, planet.y)
-            if travel_time(send, dist) > gap_eta:
-                break
+            send = _reinforcement_send(src, planet, needed, available, gap_eta, gs)
+            if send is None: continue
             trial_intents.append(Intent(src.id, planet.id, send, "reinforce"))
             trial_commits.append((src.id, send))
             needed -= send
