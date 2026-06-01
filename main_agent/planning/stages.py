@@ -391,6 +391,17 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, tra
     return intents
 
 
+def _planned_inbound(intents, committed):
+    """Ships already planned to arrive at each friendly planet this turn (e.g. the
+    reinforcements _defense_pass just queued), keyed by target planet id."""
+    planned = {}
+    for intent in intents:
+        if intent.target_planet_id in committed:
+            planned[intent.target_planet_id] = (
+                planned.get(intent.target_planet_id, 0) + intent.num_ships)
+    return planned
+
+
 def _relay_next_hop(src, dest, gs, doomed):
     """Closest friendly planet strictly closer to `dest` than `src` is (possibly
     `dest` itself) -- routes a relay one hop toward the demanding planet."""
@@ -405,7 +416,8 @@ def _relay_next_hop(src, dest, gs, doomed):
     return min(candidates, key=lambda p: distance(src.x, src.y, p.x, p.y))
 
 
-def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None, trace=None):
+def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None,
+                           trace=None, planned_inbound=None):
     """Press-only demand-pull attack relay.
 
     A frontline planet that has a viable enemy target it cannot yet afford expresses
@@ -418,6 +430,7 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
     """
     intents = []
     doomed = doomed or set()
+    planned_inbound = planned_inbound or {}
     if posture.mode != "press" or not gs.enemy_planets:
         return intents
 
@@ -425,29 +438,37 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         ctx = source_contexts.get(planet.id) if source_contexts else None
         return planet.ships - committed.get(planet.id, 0) - source_reserve(planet, gs, view, ctx)
 
-    # Attack demand per planet: ships still needed to take its nearest reachable enemy.
+    # Per-planet demand = max(attack need, defensive headroom). Attack need is the
+    # ships still needed to take its nearest reachable enemy; defensive headroom tops
+    # the planet up to its standing required garrison. A planet that needs ships for
+    # either reason becomes a demander (and so is never drained as a supplier).
     demand = {}
     for p in gs.my_planets:
         if p.id in doomed:
             continue
+        a = avail(p)
+        inbound = view.inbound_friendly.get(p.id, 0)
+        defense_need = (view.required_garrison.get(p.id, 0.0) - a - inbound
+                        - planned_inbound.get(p.id, 0))
+        attack_need = 0.0
         target = None
         for enemy in gs.enemy_planets:
             eta = intercept_travel_turns(
-                max(1, int(avail(p))), p.x, p.y, enemy.id,
+                max(1, int(a)), p.x, p.y, enemy.id,
                 gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
             if eta > COOP_MAX_ETA:
                 continue
             d = distance(p.x, p.y, enemy.x, enemy.y)
             if target is None or d < target[1]:
                 target = (enemy, d, eta)
-        if target is None:
-            continue
-        enemy, _, eta = target
-        adj = race_adjusted_garrison(enemy, eta, gs.enemy_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
-        need = capture_need(enemy, eta, view.inbound_friendly, view.inbound_enemy,
-                            {}, 1.0, adj_garrison=adj)
-        dem = need - avail(p) - view.inbound_friendly.get(p.id, 0)
+        if target is not None:
+            enemy, _, eta = target
+            adj = race_adjusted_garrison(enemy, eta, gs.enemy_fleets, gs.planet_by_id,
+                                         gs.orbiting_planet_ids, gs.angular_velocity)
+            need = capture_need(enemy, eta, view.inbound_friendly, view.inbound_enemy,
+                                {}, 1.0, adj_garrison=adj)
+            attack_need = need - a - inbound
+        dem = max(attack_need, defense_need)
         if dem > 0:
             demand[p.id] = dem
 
@@ -497,9 +518,11 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
-    if posture.mode != "consolidate":
+    if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    intents.extend(_offensive_funnel_pass(
+        gs, view, committed, source_contexts, posture, doomed, trace,
+        planned_inbound=_planned_inbound(intents, committed)))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
@@ -514,9 +537,11 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
-    if posture.mode != "consolidate":
+    if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    intents.extend(_offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    intents.extend(_offensive_funnel_pass(
+        gs, view, committed, source_contexts, posture, doomed, trace,
+        planned_inbound=_planned_inbound(intents, committed)))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
