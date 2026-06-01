@@ -3,7 +3,7 @@ from ..constants import (
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
-from ..geometry import distance, travel_time
+from ..geometry import aim_angle, distance, travel_time
 from ..posture import combat_posture, game_stage
 from ..sources import build_source_contexts, source_reserve
 from ..trace import _trace_sources, _trace_threats
@@ -252,6 +252,16 @@ def _funnel_pass(gs, view, committed, source_contexts, posture, trace=None):
         nearest = min(receivers, key=lambda p: distance(src.x, src.y, p.x, p.y))
         tt = travel_time(send, distance(src.x, src.y, nearest.x, nearest.y))
         if tt > FUNNEL_MAX_ETA:
+            continue
+        if aim_angle(src.x, src.y, src.radius, nearest.id,
+                     gs.planet_by_id, gs.orbiting_planet_ids,
+                     gs.angular_velocity, send,
+                     gs.comet_groups, gs.comet_planet_ids, gs.turn) is None:
+            if trace is not None:
+                trace.append(
+                    f"  [funnel #{src.id}->{nearest.id}]: SKIP aim_angle failed"
+                    f" (send={send})"
+                )
             continue
 
         intents.append(Intent(src.id, nearest.id, send, "reinforce"))

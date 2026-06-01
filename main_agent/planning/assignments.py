@@ -4,7 +4,7 @@ from ..posture import game_stage
 from ..scoring import biased_score, target_roi
 from ..sources import source_reserve
 import math
-from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION, COOP_BUFFER_MULT
+from ..constants import TARGET_CHECK_LIMIT, COOP_MIN_PRODUCTION, COOP_BUFFER_MULT, ATTACK_ROI_FLOOR
 from .capture import capture_need, capture_option
 from .strike_group import local_strike_group, use_local_strike_group
 from .types import AssignmentContext, Intent
@@ -118,7 +118,20 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         if best is None:
             break
 
-        _, cand, target, score, bias_note = best
+        # Mid/late ROI floor: `best[0]` is the max ranking key among all remaining
+        # live pairs (in mid/late this key is target_roi). If even the best is below
+        # the floor, every remaining pair is too, so stop firing and let the
+        # remaining sources hold their ships rather than dump them into low-value
+        # leftover targets.
+        if use_roi and best[0] < ATTACK_ROI_FLOOR:
+            if trace is not None:
+                trace.append(
+                    f"  [hold]: best remaining roi={best[0]:.1f} < floor {ATTACK_ROI_FLOOR:.1f}"
+                    f" (#{best[1]['src'].id}->{best[2].id}); sources hold"
+                )
+            break
+
+        best_key, cand, target, score, bias_note = best
         src       = cand["src"]
         available = cand["available"]
         fi = {} if finish_mode else ctx.friendly_inbound
@@ -168,9 +181,10 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         ctx.targeted.add(target.id)
         fired_sources.add(src.id)
         if trace is not None:
+            roi_note = f" roi={best_key:.1f}" if use_roi else ""
             trace.append(
                 f"  [#{src.id}->{target.id}]: FIRE {send} (need={needed})"
-                f" (avail={available:.0f}, score={score:.1f},"
+                f" (avail={available:.0f}, score={score:.1f},{roi_note}"
                 f" target_ships={target.ships}, target_prod={target.production}"
                 f"{bias_note})"
             )
@@ -192,7 +206,7 @@ def _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
         selected, slowest_eta = local_strike_group(target, gs, view, ctx.committed,
                                                     fi, ctx.enemy_inbound, ctx.planned_support, enemy_awareness,
                                                     max_group_size=group_cap,
-                                                    source_contexts=source_contexts)
+                                                    source_contexts=source_contexts, stage=stage)
         if selected is None:
             if trace is not None:
                 trace.append(f"  [coop #{target.id}]: no viable strike group (cap={group_cap})")
