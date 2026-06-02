@@ -422,15 +422,11 @@ def _relay_next_hop(src, dest, gs, doomed):
 
 def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None,
                            trace=None, planned_inbound=None, extra_postures=(), objective=None):
-    """Demand-pull attack relay routed to ONE front anchor (Phase 3 of the relay-front
-    plan). Runs in press, plus any postures in `extra_postures`.
-
-    Previously this generated attack demand at *every* reachable enemy, which sprayed
-    surplus across many staging planets and funded none to threshold. Now all attack
-    demand is concentrated at the current front objective's anchor (`select_front`),
-    sized to take the cheapest still-uncovered wedge target. Per-planet defensive
-    headroom demand is unchanged. Demands are funded LARGEST-first so the decisive
-    concentration fills before small top-ups, via the same next-hop relay routing.
+    """Attack-only demand-pull relay routed to ONE front anchor (`select_front`). Runs in
+    press, plus any postures in `extra_postures`. Concentrates surplus at the front
+    objective's anchor, sized to take the cheapest still-uncovered wedge target
+    (reachability-gated), funded via next-hop relay routing. Defense is left to
+    _defense_pass and _funnel_pass.
     """
     intents = []
     doomed = doomed or set()
@@ -489,19 +485,12 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
                     f" need={best[0]:.0f} local={local:.0f} reach={reachable_surplus:.0f}"
                     f" demand={max(0.0, attack_need):.0f}{gated}")
 
-    # Per-planet defensive headroom (top up to required garrison) -- unchanged. The
-    # anchor's demand is max(its defensive headroom, the single attack need).
+    # Attack-only relay: demand is just the single-anchor staging need. Defensive support
+    # is handled by _defense_pass (reactive) and _funnel_pass (proactive); the relay no
+    # longer carries per-planet defensive headroom.
     demand = {}
-    for p in gs.my_planets:
-        if p.id in doomed:
-            continue
-        a = avail(p)
-        inbound = view.inbound_friendly.get(p.id, 0)
-        defense_need = (view.required_garrison.get(p.id, 0.0) - a - inbound
-                        - planned_inbound.get(p.id, 0))
-        dem = max(defense_need, attack_need) if p.id == attack_anchor else defense_need
-        if dem > 0:
-            demand[p.id] = dem
+    if attack_anchor is not None and attack_need > 0:
+        demand[attack_anchor] = attack_need
 
     if not demand:
         return intents
