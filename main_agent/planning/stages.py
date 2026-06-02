@@ -2,7 +2,6 @@ import math
 
 from ..constants import (
     FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
-    COOP_MAX_ETA,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
@@ -17,6 +16,7 @@ from ..trace import (
     trace_posture_transition,
 )
 from .assignments import source_first_assignments
+from .objective import select_front
 from .types import Intent
 
 DOOMED_THREAT_WINDOW = 2
@@ -74,12 +74,15 @@ def plan_assignments(gs, view, pending, trace=None):
         trace_posture_transition(posture, trace)
         _trace_threats(gs, view, trace)
         _trace_sources(source_contexts, trace)
+    # Front objective (relay-front plan). Phase 3: routes the press-gated attack relay
+    # to a single anchor (see _offensive_funnel_pass).
+    objective = select_front(gs, view, source_contexts, trace)
     if stage == "early":
         intents = _assignments_early(gs, view, pending, posture, trace, source_contexts)
     elif stage == "mid":
-        intents = _assignments_mid(gs, view, pending, posture, trace, source_contexts)
+        intents = _assignments_mid(gs, view, pending, posture, trace, source_contexts, objective)
     else:
-        intents = _assignments_late(gs, view, pending, posture, trace, source_contexts)
+        intents = _assignments_late(gs, view, pending, posture, trace, source_contexts, objective)
     trace_intent_context(intents, gs, posture, trace)
     return intents
 
@@ -417,19 +420,16 @@ def _relay_next_hop(src, dest, gs, doomed):
 
 
 def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed=None,
-                           trace=None, planned_inbound=None, extra_postures=()):
-    """Demand-pull attack relay. Runs in press, plus any postures in `extra_postures`
-    (late stage passes "balanced" so contested late games can mass to crack targets).
+                           trace=None, planned_inbound=None, extra_postures=(), objective=None):
+    """Demand-pull attack relay routed to ONE front anchor (Phase 3 of the relay-front
+    plan). Runs in press, plus any postures in `extra_postures`.
 
-    Demand = max(attack_need, defensive headroom). attack_need is coop-aware: per
-    exposure-gated target it is capture_need minus the whole LOCAL coop-reachable force,
-    staged on the closest reachable friendly planet -- so a target the local coop can
-    already take generates no demand, and only an exposed (closing-enemy) staging planet
-    qualifies. defensive headroom tops a planet up to its required garrison. Backline
-    planets (no demand of their own) relay surplus toward each demander -- smallest
-    demand first -- via next-hop routing (each supplier sends to the closest planet that
-    is closer to the demander); for attack demands the target's local cluster is excluded
-    so external ships fill the shortfall. Sends are sized to the demand and stop once met.
+    Previously this generated attack demand at *every* reachable enemy, which sprayed
+    surplus across many staging planets and funded none to threshold. Now all attack
+    demand is concentrated at the current front objective's anchor (`select_front`),
+    sized to take the cheapest still-uncovered wedge target. Per-planet defensive
+    headroom demand is unchanged. Demands are funded LARGEST-first so the decisive
+    concentration fills before small top-ups, via the same next-hop relay routing.
     """
     intents = []
     doomed = doomed or set()
@@ -441,47 +441,45 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         ctx = source_contexts.get(planet.id) if source_contexts else None
         return planet.ships - committed.get(planet.id, 0) - source_reserve(planet, gs, view, ctx)
 
-    # Coop-aware ATTACK demand (per target): the shortfall the LOCAL coop force can't
-    # cover, staged on the closest reachable friendly planet. Subtracting the whole
-    # reachable cluster (not one planet) means a target the local coop can already take
-    # generates no demand -- so rich clusters (mid game) stop flooding.
-    attack_demand = {}      # staging planet id -> shortfall ships
-    attack_cluster = {}     # staging planet id -> reachable cluster ids (excluded as suppliers)
-    for enemy in gs.enemy_planets:
-        reachable = []
-        for p in gs.my_planets:
-            if p.id in doomed:
-                continue
-            eta = intercept_travel_turns(
-                max(1, int(avail(p))), p.x, p.y, enemy.id,
-                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-            if eta <= COOP_MAX_ETA:
-                reachable.append((p, eta))
-        if not reachable:
-            continue
-        staging, staging_eta = min(
-            reachable, key=lambda pe: distance(pe[0].x, pe[0].y, enemy.x, enemy.y))
-        # Frontline gate: only mass for an attack when the staging planet is actually
-        # exposed -- a closing enemy planet (established/forming frontline), not merely
-        # a long-range path to an enemy. Long-range/fleet intrusions are left to defense.
-        if view.exposure.get(staging.id, 0.0) <= 0.0:
-            continue
-        local_force = sum(avail(p) for p, _ in reachable)
-        adj = race_adjusted_garrison(enemy, staging_eta, gs.enemy_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
-        need = capture_need(enemy, staging_eta, view.inbound_friendly, view.inbound_enemy,
-                            {}, 1.0, adj_garrison=adj)
-        shortfall = need - local_force
-        if shortfall > attack_demand.get(staging.id, 0.0):
-            attack_demand[staging.id] = shortfall
-            attack_cluster[staging.id] = {p.id for p, _ in reachable}
+    my_ids = {p.id for p in gs.my_planets}
+    enemy_ids = {p.id for p in gs.enemy_planets}
 
-    # Combine with per-planet defensive headroom (top up to required garrison). When
-    # the attack need dominates, exclude that target's local cluster from suppliers so
-    # the relay brings in EXTERNAL ships rather than shuffling ships already counted in
-    # local_force.
+    # Single-anchor ATTACK demand from the front objective: pile EXTERNAL ships at the
+    # anchor until it can take the cheapest still-uncovered wedge enemy. One stream, not
+    # one-per-enemy -- so surplus converges instead of scattering.
+    attack_anchor = None
+    attack_need = 0.0
+    if (objective is not None and objective.get("anchor_id") in my_ids
+            and objective["anchor_id"] not in doomed):
+        anchor = gs.planet_by_id[objective["anchor_id"]]
+        best = None  # (need, target_id)
+        for eid in objective["wedge_ids"]:
+            if eid not in enemy_ids:
+                continue
+            enemy = gs.planet_by_id[eid]
+            eta = intercept_travel_turns(
+                max(1, int(avail(anchor))), anchor.x, anchor.y, enemy.id,
+                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+            adj = race_adjusted_garrison(enemy, eta, gs.enemy_fleets, gs.planet_by_id,
+                                         gs.orbiting_planet_ids, gs.angular_velocity)
+            need = capture_need(enemy, eta, view.inbound_friendly, view.inbound_enemy,
+                                {}, 1.0, adj_garrison=adj)
+            if best is None or need < best[0]:
+                best = (need, enemy.id)
+        if best is not None:
+            local = (avail(anchor) + view.inbound_friendly.get(anchor.id, 0)
+                     + planned_inbound.get(anchor.id, 0))
+            attack_need = best[0] - local
+            attack_anchor = anchor.id
+            if trace is not None:
+                trace.append(
+                    f"  [relay objective] anchor=#{anchor.id} target=#{best[1]}"
+                    f" need={best[0]:.0f} local={local:.0f}"
+                    f" demand={max(0.0, attack_need):.0f}")
+
+    # Per-planet defensive headroom (top up to required garrison) -- unchanged. The
+    # anchor's demand is max(its defensive headroom, the single attack need).
     demand = {}
-    exclude_suppliers = {}
     for p in gs.my_planets:
         if p.id in doomed:
             continue
@@ -489,26 +487,22 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         inbound = view.inbound_friendly.get(p.id, 0)
         defense_need = (view.required_garrison.get(p.id, 0.0) - a - inbound
                         - planned_inbound.get(p.id, 0))
-        attack_need = attack_demand.get(p.id, 0.0)
-        dem = max(attack_need, defense_need)
+        dem = max(defense_need, attack_need) if p.id == attack_anchor else defense_need
         if dem > 0:
             demand[p.id] = dem
-            exclude_suppliers[p.id] = (
-                attack_cluster.get(p.id, set()) if attack_need >= defense_need else set())
 
     if not demand:
         return intents
 
     planet_by_id = {p.id: p for p in gs.my_planets}
-    # Fund the planet closest to its threshold first (fastest conversion to a strike).
-    for did in sorted(demand, key=lambda pid: demand[pid]):
+    # Fund the LARGEST demand first: the decisive concentration before small top-ups.
+    for did in sorted(demand, key=lambda pid: -demand[pid]):
         dest = planet_by_id[did]
         remaining = demand[did]
-        exclude = exclude_suppliers.get(did, set())
         suppliers = sorted(
             (s for s in gs.my_planets
              if s.id != did and s.id not in demand and s.id not in doomed
-             and s.id not in exclude and avail(s) > 0),
+             and avail(s) > 0),
             key=lambda s: distance(s.x, s.y, dest.x, dest.y))
         for s in suppliers:
             if remaining <= 0:
@@ -537,7 +531,8 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
     return intents
 
 
-def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None):
+def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=None,
+                     objective=None):
     enemy_only = posture.enemy_only
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
@@ -546,12 +541,11 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     )
     if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    # Phase 1 (relay-front plan): mid relay reverts to press-only. The mid-balanced
-    # scatter relay sprayed surplus across many staging demands without funding any
-    # to threshold and stripped frontline planets -- it regressed win% ~76->68%.
+    # Relay-front plan: Phase 1 reverted mid to press-only; Phase 3 routes it to the
+    # single front anchor. Stays press-only here (balanced/consolidate are Phase 6).
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed)))
+        planned_inbound=_planned_inbound(intents, committed), objective=objective))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
@@ -560,7 +554,8 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     return intents
 
 
-def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None):
+def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=None,
+                      objective=None):
     committed = {p.id: 0 for p in gs.my_planets}
     targeted = set()
     intents, doomed = _defense_pass(
@@ -568,9 +563,12 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     )
     if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    # Phase 3 (relay-front plan): single-anchor relay. A/B: late keeps balanced (as in
+    # the 78% baseline) to isolate whether the dip came from the new logic or from
+    # dropping late-balanced.
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed),
+        planned_inbound=_planned_inbound(intents, committed), objective=objective,
         extra_postures=("balanced",)))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
