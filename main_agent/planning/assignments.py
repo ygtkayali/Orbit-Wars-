@@ -12,10 +12,13 @@ from .types import AssignmentContext, Intent
 
 def source_first_assignments(gs, view, target_pool, priority, enemy_awareness,
                               pending, committed=None, targeted=None,
-                              posture=None, trace=None, source_contexts=None):
+                              posture=None, trace=None, source_contexts=None,
+                              objective=None):
     ctx = AssignmentContext.fresh(gs, view, target_pool, pending, committed, targeted)
     stage       = game_stage(gs)
     finish_mode = posture is not None and posture.mode in ("finish", "press")
+    objective_ids = (frozenset(objective["wedge_ids"])
+                     if objective and objective.get("wedge_ids") else None)
 
     if trace is not None:
         trace.append(
@@ -26,14 +29,15 @@ def source_first_assignments(gs, view, target_pool, priority, enemy_awareness,
         )
 
     coop_needed = _solo_pass(gs, view, target_pool, priority,
-                             enemy_awareness, ctx, stage, finish_mode, trace, source_contexts)
+                             enemy_awareness, ctx, stage, finish_mode, trace, source_contexts,
+                             objective_ids)
     _coop_pass(gs, view, coop_needed, priority, enemy_awareness,
                ctx, stage, finish_mode, posture, trace, source_contexts)
     return ctx.intents
 
 
 def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
-               ctx, stage, finish_mode, trace, source_contexts):
+               ctx, stage, finish_mode, trace, source_contexts, objective_ids=None):
     """Global highest-score-first solo allocation.
 
     Instead of iterating sources by ship count and letting each fire once at its
@@ -78,7 +82,8 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
             [(t, score, bias_note)
              for t in target_pool
              if t.id not in ctx.targeted
-             for score, bias_note in [biased_score(t, src, available, gs, view, stage, src_ctx)]],
+             for score, bias_note in [biased_score(t, src, available, gs, view, stage,
+                                                    src_ctx, objective_ids)]],
             key=lambda x: x[1],
             reverse=True,
         )
@@ -96,7 +101,7 @@ def _solo_pass(gs, view, target_pool, priority, enemy_awareness,
         items = []
         for t, s, b in uncovered[:TARGET_CHECK_LIMIT]:
             key = target_roi(t, src, available, gs, view, stage,
-                             ctx.planned_support) if use_roi else s
+                             ctx.planned_support, objective_ids) if use_roi else s
             items.append((t, s, b, key))
         if items:
             candidates.append({"src": src, "src_ctx": src_ctx,

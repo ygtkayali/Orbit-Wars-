@@ -64,6 +64,7 @@ EXPOSURE_WEIGHT         = 0.3
 CLOSING_THREAT_WEIGHT   = 0.35
 TARGET_SECURITY_SLOPE   = 0.6
 TARGET_SECURITY_MIN     = 0.4
+OBJECTIVE_SCORE_MULT    = 1.2   # score/ROI boost for targets on the current front objective
 DANGER_ZONE_RADIUS      = 10
 CRITICAL_FIRE_BUFFER            = 2
 CRITICAL_ATTACK_MIN_PROD        = 3
@@ -166,6 +167,7 @@ TUNING_BATCHES = {
         "MIN_SHIPS_REINFORCE",
         "TARGET_SECURITY_SLOPE",
         "TARGET_SECURITY_MIN",
+        "OBJECTIVE_SCORE_MULT",
     ),
     "reinforcement_funnel": (
         "FUNNEL_SEND_FRAC",

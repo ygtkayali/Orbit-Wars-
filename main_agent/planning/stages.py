@@ -2,6 +2,7 @@ import math
 
 from ..constants import (
     FUNNEL_MAX_ETA, FUNNEL_MIN_SEND, FUNNEL_SEND_FRAC,
+    COOP_MAX_ETA,
     FUTURE_THREAT_HORIZON,
     MIN_SHIPS_REINFORCE,
 )
@@ -469,13 +470,24 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         if best is not None:
             local = (avail(anchor) + view.inbound_friendly.get(anchor.id, 0)
                      + planned_inbound.get(anchor.id, 0))
-            attack_need = best[0] - local
-            attack_anchor = anchor.id
+            # Reachability gate: only raise demand if the WHOLE reachable force (anchor +
+            # planets within COOP_MAX_ETA of it) could actually fund the strike. Otherwise
+            # we'd dribble defensive surplus toward an anchor that never reaches threshold
+            # ("demand left 109 forever") -- a drain with no payoff.
+            reachable_surplus = sum(
+                avail(p) for p in gs.my_planets
+                if p.id == anchor.id or intercept_travel_turns(
+                    max(1, int(avail(p))), p.x, p.y, anchor.id, gs.planet_by_id,
+                    gs.orbiting_planet_ids, gs.angular_velocity) <= COOP_MAX_ETA)
+            if best[0] <= reachable_surplus:
+                attack_need = best[0] - local
+                attack_anchor = anchor.id
             if trace is not None:
+                gated = "" if attack_anchor is not None else " GATED(unfundable)"
                 trace.append(
                     f"  [relay objective] anchor=#{anchor.id} target=#{best[1]}"
-                    f" need={best[0]:.0f} local={local:.0f}"
-                    f" demand={max(0.0, attack_need):.0f}")
+                    f" need={best[0]:.0f} local={local:.0f} reach={reachable_surplus:.0f}"
+                    f" demand={max(0.0, attack_need):.0f}{gated}")
 
     # Per-planet defensive headroom (top up to required garrison) -- unchanged. The
     # anchor's demand is max(its defensive headroom, the single attack need).
@@ -541,8 +553,10 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     )
     if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    # Relay-front plan: Phase 1 reverted mid to press-only; Phase 3 routes it to the
-    # single front anchor. Stays press-only here (balanced/consolidate are Phase 6).
+    # Single front-anchor relay, press-only in mid. Tested with a reachability gate:
+    # balanced enablement recovered 54%->62% (un-gated drain was ~8pp) but stayed below
+    # the 78% press-only baseline (~16pp is the front concept itself), so mid stays
+    # press-only. The gate is kept -- it only prevents unfundable forward drains.
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
         planned_inbound=_planned_inbound(intents, committed), objective=objective))
@@ -550,7 +564,8 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
                                             pending, committed, targeted, posture,
-                                            trace=trace, source_contexts=source_contexts))
+                                            trace=trace, source_contexts=source_contexts,
+                                            objective=objective))
     return intents
 
 
@@ -563,9 +578,8 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     )
     if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    # Phase 3 (relay-front plan): single-anchor relay. A/B: late keeps balanced (as in
-    # the 78% baseline) to isolate whether the dip came from the new logic or from
-    # dropping late-balanced.
+    # Single front-anchor relay. Late keeps balanced (the 78% baseline); consolidate
+    # stays off (the Phase 6 preview regressed it badly).
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
         planned_inbound=_planned_inbound(intents, committed), objective=objective,
@@ -573,5 +587,6 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,
-                                            trace=trace, source_contexts=source_contexts))
+                                            trace=trace, source_contexts=source_contexts,
+                                            objective=objective))
     return intents

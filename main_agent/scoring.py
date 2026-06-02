@@ -147,8 +147,17 @@ def _role_target_score(raw_score, src_ctx, target, src):
     return raw_score + nudge, f" front raw={raw_score:.1f} +{nudge:.1f}"
 
 
-def biased_score(target, src, available, gs, view, stage, src_ctx):
-    """Canonical target score: base score_target + role-aware bias.
+def _objective_target_score(raw_score, target, objective_ids):
+    """Boost targets on the committed front objective so the single attack-selection
+    pass naturally fires at the front (and stays above the ROI floor). One selection
+    surface: the relay only hauls ships; scoring decides what gets struck."""
+    if raw_score <= 0 or not objective_ids or target.id not in objective_ids:
+        return raw_score, ""
+    return raw_score * OBJECTIVE_SCORE_MULT, f" objective x{OBJECTIVE_SCORE_MULT:.2f}"
+
+
+def biased_score(target, src, available, gs, view, stage, src_ctx, objective_ids=None):
+    """Canonical target score: base score_target + role-aware bias + front objective.
 
     Returns (score, bias_note). Callers should sort by score descending.
     """
@@ -158,8 +167,9 @@ def biased_score(target, src, available, gs, view, stage, src_ctx):
     )
     boosted, weak_note = _weakest_enemy_score(boosted, target, gs)
     boosted, battle_note = _enemy_battle_score(boosted, target, gs, view)
-    score, role_note = _role_target_score(boosted, src_ctx, target, src)
-    return score, neutral_note + weak_note + battle_note + role_note
+    boosted, role_note = _role_target_score(boosted, src_ctx, target, src)
+    score, obj_note = _objective_target_score(boosted, target, objective_ids)
+    return score, neutral_note + weak_note + battle_note + role_note + obj_note
 
 
 def prospective_retention_need(target, gs, view, stage):
@@ -182,13 +192,17 @@ def prospective_retention_need(target, gs, view, stage):
     return min(FOOTHOLD_RETENTION_CAP, math.ceil(reserve))
 
 
-def target_roi(target, src, available, gs, view, stage, planned_support):
+def target_roi(target, src, available, gs, view, stage, planned_support,
+               objective_ids=None):
     """Per-ship expected return of capturing `target` from `src`.
 
     Cheap proxy: uses (target.ships + prod*travel for enemies) - friendly_help
     as the cost denominator (no convergence). Enemy targets double the numerator
     to credit the production we deny them ("ship change").
     Returns 0 when the play can't pay back (no useful turns left).
+
+    Targets on the committed front objective are boosted by OBJECTIVE_SCORE_MULT so
+    the mid/late firing order (keyed on this ROI) prefers cracking the front.
     """
     travel_turns = intercept_travel_turns(available, src.x, src.y, target.id,
                                           gs.planet_by_id, gs.orbiting_planet_ids,
@@ -199,8 +213,12 @@ def target_roi(target, src, available, gs, view, stage, planned_support):
     friendly_help = view.inbound_friendly[target.id] + planned_support.get(target.id, 0)
     if target.owner == -1:
         needed_proxy = max(1, target.ships + 1 - friendly_help)
-        return (target.production * useful_turns) / needed_proxy
-    retention = prospective_retention_need(target, gs, view, stage)
-    needed_proxy = max(1, target.ships + target.production * travel_turns + 1
-                       + retention - friendly_help)
-    return (2 * target.production * useful_turns) / needed_proxy
+        roi = (target.production * useful_turns) / needed_proxy
+    else:
+        retention = prospective_retention_need(target, gs, view, stage)
+        needed_proxy = max(1, target.ships + target.production * travel_turns + 1
+                           + retention - friendly_help)
+        roi = (2 * target.production * useful_turns) / needed_proxy
+    if objective_ids and target.id in objective_ids:
+        roi *= OBJECTIVE_SCORE_MULT
+    return roi
