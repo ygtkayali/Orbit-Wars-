@@ -546,10 +546,12 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     )
     if posture.mode not in ("consolidate", "press"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
+    # Phase 1 (relay-front plan): mid relay reverts to press-only. The mid-balanced
+    # scatter relay sprayed surplus across many staging demands without funding any
+    # to threshold and stripped frontline planets -- it regressed win% ~76->68%.
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed),
-        extra_postures=("balanced",)))
+        planned_inbound=_planned_inbound(intents, committed)))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
