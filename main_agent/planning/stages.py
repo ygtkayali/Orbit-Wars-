@@ -540,15 +540,14 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
     intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
-    if posture.mode not in ("consolidate", "press"):
+    if posture.mode not in ("counter", "press", "finish"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    # Single front-anchor relay, press-only in mid. Tested with a reachability gate:
-    # balanced enablement recovered 54%->62% (un-gated drain was ~8pp) but stayed below
-    # the 78% press-only baseline (~16pp is the front concept itself), so mid stays
-    # press-only. The gate is kept -- it only prevents unfundable forward drains.
+    # Attack relay: all offense regimes (press + counter + finish). Mass ships at the
+    # front anchor and strike (reachability-gated).
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed), objective=objective))
+        planned_inbound=_planned_inbound(intents, committed), objective=objective,
+        extra_postures=("counter", "finish")))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
@@ -565,14 +564,13 @@ def _assignments_late(gs, view, pending, posture, trace=None, source_contexts=No
     intents, doomed = _defense_pass(
         gs, view, committed, posture, trace, source_contexts
     )
-    if posture.mode not in ("consolidate", "press"):
+    if posture.mode not in ("counter", "press", "finish"):
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
-    # Single front-anchor relay. Late keeps balanced (the 78% baseline); consolidate
-    # stays off (the Phase 6 preview regressed it badly).
+    # Attack relay: press + balanced + counter + finish (all offense regimes).
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
         planned_inbound=_planned_inbound(intents, committed), objective=objective,
-        extra_postures=("balanced",)))
+        extra_postures=("balanced", "counter", "finish")))
 
     intents.extend(source_first_assignments(gs, view, gs.enemy_planets, "attack", 1.0,
                                             pending, committed, targeted, posture,

@@ -3,13 +3,6 @@ from dataclasses import dataclass
 from .constants import *
 from .sources import source_reserve
 
-CONSOLIDATE_EXIT_ADVANTAGE = 0.48
-CONSOLIDATE_EXIT_TURNS = 3
-
-_consolidating = False
-_consolidate_recovery_turns = 0
-
-
 @dataclass
 class Posture:
     mode: str
@@ -21,9 +14,9 @@ class Posture:
 
 
 def reset_combat_posture_state():
-    global _consolidating, _consolidate_recovery_turns
-    _consolidating = False
-    _consolidate_recovery_turns = 0
+    # No persistent posture state since 'consolidate' (and its sticky hysteresis) was
+    # removed. Kept for the test harness, which calls this per game.
+    pass
 
 
 def _my_prod_ratio(gs):
@@ -108,7 +101,6 @@ def _battle_royale_posture(gs, view, prod_share, ship_share, available_ratio, ad
 
 
 def combat_posture(gs, view):
-    global _consolidating, _consolidate_recovery_turns
     prod_share, ship_share, available_ratio, advantage = advantage_metrics(gs, view)
     battle_royale = _battle_royale_posture(
         gs, view, prod_share, ship_share, available_ratio, advantage
@@ -120,27 +112,17 @@ def combat_posture(gs, view):
         ship_share >= FINISH_SHIP_SHARE or available_ratio >= FINISH_AVAILABLE_RATIO
     )
     if winning or advantage >= FINISH_ADVANTAGE_SCORE:
-        reset_combat_posture_state()
         return Posture("finish", True,  prod_share, ship_share, available_ratio, advantage)
     if advantage >= PRESS_ADVANTAGE_SCORE:
-        reset_combat_posture_state()
         return Posture("press",  False, prod_share, ship_share, available_ratio, advantage)
-
-    if _consolidating:
-        if advantage >= CONSOLIDATE_EXIT_ADVANTAGE:
-            _consolidate_recovery_turns += 1
-        else:
-            _consolidate_recovery_turns = 0
-        if _consolidate_recovery_turns < CONSOLIDATE_EXIT_TURNS:
-            return Posture("consolidate", False, prod_share, ship_share, available_ratio, advantage)
-        reset_combat_posture_state()
 
     if game_stage(gs) == "early" and not defensive_pressure(gs, view):
         return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
     if advantage <= DEFEND_ADVANTAGE_SCORE:
-        _consolidating = True
-        _consolidate_recovery_turns = 0
-        return Posture("consolidate", False,  prod_share, ship_share, available_ratio, advantage)
+        # No turtling. Behind => COUNTER: stop expanding, throw everything at the enemy,
+        # relay open so ships mass into strikes instead of sitting. Replaces the old
+        # sticky 'consolidate' death spiral.
+        return Posture("counter", True,  prod_share, ship_share, available_ratio, advantage)
     return Posture("balanced", False, prod_share, ship_share, available_ratio, advantage)
 
 
