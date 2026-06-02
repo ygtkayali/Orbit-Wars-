@@ -421,13 +421,15 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
     """Demand-pull attack relay. Runs in press, plus any postures in `extra_postures`
     (late stage passes "balanced" so contested late games can mass to crack targets).
 
-    Each planet's demand = max(attack_need, defensive headroom): attack_need is
-    capture_need(nearest reachable enemy) - available - inbound; defensive headroom
-    tops it up to its required garrison. Backline planets (no demand of their own)
-    relay surplus toward each demander -- smallest demand first -- via next-hop
-    routing: each supplier sends to the closest planet that is closer to the
-    demander. Sends are sized to the demand and stop once it is met, so ships
-    consolidate to a capture threshold instead of trickling without a requirement.
+    Demand = max(attack_need, defensive headroom). attack_need is coop-aware: per
+    exposure-gated target it is capture_need minus the whole LOCAL coop-reachable force,
+    staged on the closest reachable friendly planet -- so a target the local coop can
+    already take generates no demand, and only an exposed (closing-enemy) staging planet
+    qualifies. defensive headroom tops a planet up to its required garrison. Backline
+    planets (no demand of their own) relay surplus toward each demander -- smallest
+    demand first -- via next-hop routing (each supplier sends to the closest planet that
+    is closer to the demander); for attack demands the target's local cluster is excluded
+    so external ships fill the shortfall. Sends are sized to the demand and stop once met.
     """
     intents = []
     doomed = doomed or set()
@@ -439,11 +441,47 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         ctx = source_contexts.get(planet.id) if source_contexts else None
         return planet.ships - committed.get(planet.id, 0) - source_reserve(planet, gs, view, ctx)
 
-    # Per-planet demand = max(attack need, defensive headroom). Attack need is the
-    # ships still needed to take its nearest reachable enemy; defensive headroom tops
-    # the planet up to its standing required garrison. A planet that needs ships for
-    # either reason becomes a demander (and so is never drained as a supplier).
+    # Coop-aware ATTACK demand (per target): the shortfall the LOCAL coop force can't
+    # cover, staged on the closest reachable friendly planet. Subtracting the whole
+    # reachable cluster (not one planet) means a target the local coop can already take
+    # generates no demand -- so rich clusters (mid game) stop flooding.
+    attack_demand = {}      # staging planet id -> shortfall ships
+    attack_cluster = {}     # staging planet id -> reachable cluster ids (excluded as suppliers)
+    for enemy in gs.enemy_planets:
+        reachable = []
+        for p in gs.my_planets:
+            if p.id in doomed:
+                continue
+            eta = intercept_travel_turns(
+                max(1, int(avail(p))), p.x, p.y, enemy.id,
+                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
+            if eta <= COOP_MAX_ETA:
+                reachable.append((p, eta))
+        if not reachable:
+            continue
+        staging, staging_eta = min(
+            reachable, key=lambda pe: distance(pe[0].x, pe[0].y, enemy.x, enemy.y))
+        # Frontline gate: only mass for an attack when the staging planet is actually
+        # exposed -- a closing enemy planet (established/forming frontline), not merely
+        # a long-range path to an enemy. Long-range/fleet intrusions are left to defense.
+        if view.exposure.get(staging.id, 0.0) <= 0.0:
+            continue
+        local_force = sum(avail(p) for p, _ in reachable)
+        adj = race_adjusted_garrison(enemy, staging_eta, gs.enemy_fleets, gs.planet_by_id,
+                                     gs.orbiting_planet_ids, gs.angular_velocity)
+        need = capture_need(enemy, staging_eta, view.inbound_friendly, view.inbound_enemy,
+                            {}, 1.0, adj_garrison=adj)
+        shortfall = need - local_force
+        if shortfall > attack_demand.get(staging.id, 0.0):
+            attack_demand[staging.id] = shortfall
+            attack_cluster[staging.id] = {p.id for p, _ in reachable}
+
+    # Combine with per-planet defensive headroom (top up to required garrison). When
+    # the attack need dominates, exclude that target's local cluster from suppliers so
+    # the relay brings in EXTERNAL ships rather than shuffling ships already counted in
+    # local_force.
     demand = {}
+    exclude_suppliers = {}
     for p in gs.my_planets:
         if p.id in doomed:
             continue
@@ -451,27 +489,12 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
         inbound = view.inbound_friendly.get(p.id, 0)
         defense_need = (view.required_garrison.get(p.id, 0.0) - a - inbound
                         - planned_inbound.get(p.id, 0))
-        attack_need = 0.0
-        target = None
-        for enemy in gs.enemy_planets:
-            eta = intercept_travel_turns(
-                max(1, int(a)), p.x, p.y, enemy.id,
-                gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity)
-            if eta > COOP_MAX_ETA:
-                continue
-            d = distance(p.x, p.y, enemy.x, enemy.y)
-            if target is None or d < target[1]:
-                target = (enemy, d, eta)
-        if target is not None:
-            enemy, _, eta = target
-            adj = race_adjusted_garrison(enemy, eta, gs.enemy_fleets, gs.planet_by_id,
-                                         gs.orbiting_planet_ids, gs.angular_velocity)
-            need = capture_need(enemy, eta, view.inbound_friendly, view.inbound_enemy,
-                                {}, 1.0, adj_garrison=adj)
-            attack_need = need - a - inbound
+        attack_need = attack_demand.get(p.id, 0.0)
         dem = max(attack_need, defense_need)
         if dem > 0:
             demand[p.id] = dem
+            exclude_suppliers[p.id] = (
+                attack_cluster.get(p.id, set()) if attack_need >= defense_need else set())
 
     if not demand:
         return intents
@@ -481,9 +504,11 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
     for did in sorted(demand, key=lambda pid: demand[pid]):
         dest = planet_by_id[did]
         remaining = demand[did]
+        exclude = exclude_suppliers.get(did, set())
         suppliers = sorted(
             (s for s in gs.my_planets
-             if s.id != did and s.id not in demand and s.id not in doomed and avail(s) > 0),
+             if s.id != did and s.id not in demand and s.id not in doomed
+             and s.id not in exclude and avail(s) > 0),
             key=lambda s: distance(s.x, s.y, dest.x, dest.y))
         for s in suppliers:
             if remaining <= 0:
@@ -523,7 +548,8 @@ def _assignments_mid(gs, view, pending, posture, trace=None, source_contexts=Non
         intents.extend(_funnel_pass(gs, view, committed, source_contexts, posture, doomed, trace))
     intents.extend(_offensive_funnel_pass(
         gs, view, committed, source_contexts, posture, doomed, trace,
-        planned_inbound=_planned_inbound(intents, committed)))
+        planned_inbound=_planned_inbound(intents, committed),
+        extra_postures=("balanced",)))
 
     targets = gs.enemy_planets if enemy_only else gs.enemy_planets + gs.neutral_planets
     intents.extend(source_first_assignments(gs, view, targets, "attack", 1.0,
