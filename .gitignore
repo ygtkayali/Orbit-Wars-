@@ -8,3 +8,5 @@ tools/tuning_results/*
 tools/tuning_data
 tools/tuning_proposals
 failed_ml_rl
+rl/offline/cache/
+orbit-wars-episodes-*

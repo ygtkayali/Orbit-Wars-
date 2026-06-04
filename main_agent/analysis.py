@@ -203,6 +203,21 @@ def closing_threat_to(src, target, planet_by_id, orbiting_planet_ids, angular_ve
     return strength / tt if tt > 0 else 0.0
 
 
+def combat_readiness_target(planet, enemy_planets, eta_cap, fraction):
+    """Ships this planet should keep stationed to be combat-ready: the enemy strike that
+    could LAND here within `eta_cap` turns (each enemy planet's launchable garrison grown
+    by its production over the travel), scaled by `fraction`. Naturally ~0 when no enemy
+    is in range, so safe/early planets keep full expansion tempo -- the readiness reserve
+    only bites where an enemy can actually reach."""
+    reachable = 0.0
+    for ep in enemy_planets:
+        d = distance(ep.x, ep.y, planet.x, planet.y)
+        tt = travel_time(max(1, int(ep.ships)), d)
+        if tt <= eta_cap:
+            reachable += ep.ships + ep.production * tt
+    return fraction * reachable
+
+
 def planet_value(planet, turns_remaining):
     return planet.production ** PROD_VALUE_EXP * turns_remaining
 

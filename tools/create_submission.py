@@ -25,6 +25,7 @@ MODULE_ORDER = [
     "planning.capture",
     "planning.strike_group",
     "planning.assignments",
+    "planning.objective",
     "planning.stages",
     "execution",
     "agent",

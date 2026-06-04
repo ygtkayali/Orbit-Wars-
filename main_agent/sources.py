@@ -51,12 +51,21 @@ def _security_at(x, y, gs):
     return ally_w / total if total > 1e-9 else 0.5
 
 
-def source_reserve(src, gs, view, src_ctx=None):
+def source_reserve(src, gs, view, src_ctx=None, include_readiness=False):
     req = view.future_required_garrison[src.id]
     already = view.inbound_friendly[src.id]
     garrison_reserve = max(0.0, req - already)
     enemy_in = view.inbound_enemy[src.id]
-    return max(garrison_reserve, max(0.0, enemy_in - already))
+    base = max(garrison_reserve, max(0.0, enemy_in - already))
+    if not include_readiness:
+        return base
+    # Combat readiness is the TRANSITION out of pure expansion: when an enemy can reach
+    # this planet, don't fritter its ships on far neutrals -- hold them for engagement.
+    # Applied to EXPANSION only (not attack/defense): once you commit, readiness ships go
+    # with the strike; you've passed readiness, it's not a standing reserve. ~0 when no
+    # enemy is in range, so safe/early planets keep full expansion tempo.
+    readiness = max(0.0, view.combat_readiness.get(src.id, 0.0) - already)
+    return max(base, readiness)
 
 
 def _classify_source(src, gs, view, stage, posture, any_exposed_orbiting):

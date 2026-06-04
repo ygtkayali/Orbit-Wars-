@@ -485,9 +485,10 @@ def _offensive_funnel_pass(gs, view, committed, source_contexts, posture, doomed
                     f" need={best[0]:.0f} local={local:.0f} reach={reachable_surplus:.0f}"
                     f" demand={max(0.0, attack_need):.0f}{gated}")
 
-    # Attack-only relay: demand is just the single-anchor staging need. Defensive support
-    # is handled by _defense_pass (reactive) and _funnel_pass (proactive); the relay no
-    # longer carries per-planet defensive headroom.
+    # Attack-only relay: demand is just the single-anchor staging need. Combat-readiness
+    # is enforced by the source_reserve floor (planets hold their own ready garrison);
+    # routing backline surplus to prep frontlines instead competed with the bulk strike
+    # and regressed (24%->22% vs new_agent), so the relay stays purely offensive.
     demand = {}
     if attack_anchor is not None and attack_need > 0:
         demand[attack_anchor] = attack_need

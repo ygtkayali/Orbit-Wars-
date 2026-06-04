@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from .analysis import (
     _required_garrison,
     anticipated_threat_gap,
+    combat_readiness_target,
     compute_danger_zone_strength,
     compute_exposure_pressure,
     inbound_enemy_pressure,
@@ -19,7 +20,8 @@ from .analysis import (
     inbound_owner_waves,
     threat_info,
 )
-from .constants import BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, DANGER_ZONE_RADIUS, EXPOSURE_HORIZON, FUTURE_THREAT_HORIZON
+from .constants import (BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, DANGER_ZONE_RADIUS,
+                        EXPOSURE_HORIZON, FUTURE_THREAT_HORIZON, READINESS_ETA, READINESS_FRACTION)
 from .geometry import distance
 from .sources import _security_at
 
@@ -49,6 +51,7 @@ class TacticalView:
     enemy_battles:     dict   # planet_id -> EnemyBattleOpportunity
     exposure_danger_zone: dict   # planet_id -> float, my_planets only — enemy ship strength within DANGER_ZONE_RADIUS
     in_my_danger_zone: dict   # enemy planet_id -> bool — enemy planet sitting within DANGER_ZONE_RADIUS of any of my planets
+    combat_readiness: dict   # planet_id -> float, my_planets only — ships to keep stationed vs reachable enemy strike
 
     @classmethod
     def from_gamestate(cls, gs):
@@ -113,9 +116,14 @@ class TacticalView:
             )
             for ep in gs.enemy_planets
         }
+        combat_readiness = {
+            p.id: combat_readiness_target(
+                p, gs.enemy_planets, READINESS_ETA, READINESS_FRACTION)
+            for p in gs.my_planets
+        }
         return cls(inbound_friendly, inbound_enemy, inbound_enemy_pressure_map, threat, required_garrison,
                    future_gap, future_required_garrison, exposure, security, target_security, enemy_battles,
-                   exposure_danger_zone, in_my_danger_zone)
+                   exposure_danger_zone, in_my_danger_zone, combat_readiness)
 
 
 def _enemy_battle_opportunities(gs):
