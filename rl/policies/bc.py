@@ -58,7 +58,8 @@ def _pick(logits, mask_list, rng, greedy):
 
 @torch.no_grad()
 def act(player_obs, model, device="cpu", greedy=True, rng=None,
-        stop_threshold=0.5, max_launches=config.K_MAX_LAUNCHES):
+        stop_threshold=0.5, max_launches=config.K_MAX_LAUNCHES, stats=None,
+        stop_bias=0.0):
     """Decode a StructuredAction (list[LaunchToken]) for one seat.
 
     greedy=True takes argmax heads and stops when P(stop) >= stop_threshold;
@@ -72,35 +73,45 @@ def act(player_obs, model, device="cpu", greedy=True, rng=None,
 
     action = []
     rejects = 0
+    stop_probs = []
+    term = "cap"
     while len(action) < max_launches:
         if not masker.any_source():
+            term = "no_source_hold" if not action else "no_source_after"
             break
         committed, scalars = _snapshot_step_state(gs, masker)
         committed_t = torch.tensor(committed[None, :], device=device)
         scalars_t = torch.tensor(scalars[None, :], device=device)
 
-        p_stop = float(torch.sigmoid(model.stop_logits(ctx, scalars_t)).item())
+        stop_logit = model.stop_logits(ctx, scalars_t) + float(stop_bias)
+        p_stop = float(torch.sigmoid(stop_logit).item())
+        stop_probs.append(p_stop)
         if greedy:
             if p_stop >= stop_threshold:
+                term = "stop"
                 break
         elif rng.random() < p_stop:
+            term = "stop"
             break
 
         src_idx = _pick(model.source_logits(planet_h, ctx, committed_t),
                         masker.source_mask(), rng, greedy)
         if src_idx is None:
+            term = "dead_end_source"
             break
         src_t = torch.tensor([src_idx], device=device)
         tgt_idx = _pick(
             model.target_logits(planet_h, ctx, batch["edges"], src_t),
             masker.target_mask(src_idx), rng, greedy)
         if tgt_idx is None:
+            term = "dead_end_target"
             break
         tgt_t = torch.tensor([tgt_idx], device=device)
         amt_idx = _pick(
             model.amount_logits(planet_h, ctx, batch["edges"], src_t, tgt_t),
             masker.amount_mask(src_idx, tgt_idx), rng, greedy)
         if amt_idx is None:
+            term = "dead_end_amount"
             break
 
         if masker.confirm(src_idx, tgt_idx, amt_idx) > 0:
@@ -108,5 +119,11 @@ def act(player_obs, model, device="cpu", greedy=True, rng=None,
         else:
             rejects += 1
             if rejects >= MAX_REJECTS:
+                term = "reject_cap"
                 break
+    if stats is not None:
+        stats["stop_probs"] = stop_probs
+        stats["term"] = term
+        stats["rejects"] = rejects
+        stats["confirmed"] = list(masker.launches)
     return action

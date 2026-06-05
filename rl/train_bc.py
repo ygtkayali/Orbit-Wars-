@@ -80,6 +80,16 @@ class BuildStats:
     approximated_amount: int = 0
 
 
+@dataclass
+class CachedDataset:
+    cache_dir: str
+    cache_paths: list
+    stats: BuildStats
+    selected_agent: str | None
+    winning_only: bool
+    episodes: set
+
+
 def _as_bool_array(values, size):
     arr = np.zeros(size, dtype=bool)
     arr[:len(values)] = values
@@ -108,14 +118,37 @@ def _amount_bucket(gs, src, tgt, ships, available, strict=False):
     return best[1], True
 
 
-def _agent_filter(folder, agent, min_teacher_games, exclude):
+def _best_teacher(folders, min_games=1, exclude=()):
+    exclude = set(exclude or ())
+    merged = {}
+    for folder in folders:
+        for name, s in teachers.agent_stats(folder).items():
+            if name in exclude:
+                continue
+            row = merged.setdefault(name, {"games": 0, "wins": 0, "decisive_sum": 0.0})
+            row["games"] += s["games"]
+            row["wins"] += s["wins"]
+            row["decisive_sum"] += s["avg_decisiveness_of_wins"] * s["wins"]
+    candidates = []
+    for name, s in merged.items():
+        if s["games"] < min_games:
+            continue
+        winrate = s["wins"] / s["games"] if s["games"] else 0.0
+        decisive = s["decisive_sum"] / s["wins"] if s["wins"] else 0.0
+        candidates.append((name, winrate * decisive, s["games"]))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda x: (x[1], x[2]))[0]
+
+
+def _agent_filter(folders, agent, min_teacher_games, exclude):
     if agent == "winning":
         return None, True
     if agent == "all":
         return None, False
     if agent == "auto":
-        selected = teachers.best_teacher(
-            folder, min_games=min_teacher_games, exclude=exclude)
+        selected = _best_teacher(
+            folders, min_games=min_teacher_games, exclude=exclude)
         if selected is None:
             raise SystemExit("no BC teacher matched -- lower --min-teacher-games or use --agent all")
         return selected, False
@@ -134,8 +167,27 @@ def _cache_signature(agent, selected_agent, winning_only, hold_ratio,
     return hashlib.sha1(material.encode()).hexdigest()[:16]
 
 
-def _episode_paths(folder):
-    return sorted(glob.glob(os.path.join(folder, "*.json")))
+def _resolve_episode_folders(folder):
+    raw_items = folder if isinstance(folder, (list, tuple)) else [folder]
+    raw_items = [item for item in raw_items if item]
+    if not raw_items:
+        raw_items = ["orbit-wars-episodes-*"]
+    folders = []
+    for raw in raw_items:
+        matches = sorted(path for path in glob.glob(raw) if os.path.isdir(path))
+        folders.extend(matches if matches else [raw])
+    folders = sorted(dict.fromkeys(folders))
+    missing = [path for path in folders if not os.path.isdir(path)]
+    if missing:
+        raise SystemExit(f"episode folder(s) not found: {', '.join(missing)}")
+    return folders
+
+
+def _episode_paths(folders):
+    out = []
+    for folder in folders:
+        out.extend(glob.glob(os.path.join(folder, "*.json")))
+    return sorted(out)
 
 
 def _episode_cache_path(cache_dir, path):
@@ -335,10 +387,11 @@ def build_examples(folder, agent="winning", min_teacher_games=2, exclude=(),
     stops loading its shard because only current folder paths are enumerated.
     """
     del cache_save_every  # Kept for CLI compatibility with older invocations.
-    agent_filter, winning_only = _agent_filter(folder, agent, min_teacher_games, exclude)
+    folders = _resolve_episode_folders(folder)
+    agent_filter, winning_only = _agent_filter(folders, agent, min_teacher_games, exclude)
     examples = []
     stats = BuildStats()
-    paths = _episode_paths(folder)
+    paths = _episode_paths(folders)
     t0 = time.time()
 
     if max_records is not None:
@@ -431,6 +484,80 @@ def build_examples(folder, agent="winning", min_teacher_games=2, exclude=(),
     return examples, stats, agent_filter, winning_only
 
 
+def prepare_cached_dataset(folder, agent="winning", min_teacher_games=2, exclude=(),
+                           hold_ratio=0.25, seed=0, strict_amount=False,
+                           rebuild_cache=False, build_workers=1,
+                           progress_every=5000):
+    """Ensure per-episode shards exist, then summarize them without retaining
+    examples. Training/eval can stream the returned `cache_paths` shard-by-shard."""
+    folders = _resolve_episode_folders(folder)
+    agent_filter, winning_only = _agent_filter(folders, agent, min_teacher_games, exclude)
+    paths = _episode_paths(folders)
+    signature = _cache_signature(
+        agent, agent_filter, winning_only, hold_ratio, seed, strict_amount)
+    cache_dir = os.path.join(_CACHE_DIR, "bc_train", signature)
+    cache_of = {path: _episode_cache_path(cache_dir, path) for path in paths}
+    todo = []
+    t0 = time.time()
+
+    for path in paths:
+        cache_path = cache_of[path]
+        if rebuild_cache or not os.path.exists(cache_path):
+            todo.append(path)
+            continue
+        payload = _load_cache(cache_path)
+        if payload is None or not payload.get("complete", True):
+            todo.append(path)
+
+    print(f"[cache] found {len(paths) - len(todo)}/{len(paths)} episode shards "
+          f"under {cache_dir} in {time.time() - t0:.1f}s", flush=True)
+
+    if todo:
+        print(f"[cache] building {len(todo)} episode shard(s)", flush=True)
+        if build_workers > 1 and len(todo) > 1:
+            jobs = [
+                (path, cache_of[path], agent_filter, winning_only,
+                 hold_ratio, seed, strict_amount)
+                for path in todo
+            ]
+            completed = 0
+            with concurrent.futures.ProcessPoolExecutor(max_workers=build_workers) as executor:
+                for _cache_path, records_seen, shard_examples in executor.map(
+                        _build_episode_cache, jobs):
+                    completed += 1
+                    if progress_every and completed % max(1, progress_every) == 0:
+                        print(
+                            f"[build] shards={completed}/{len(todo)} "
+                            f"last_records={records_seen} last_examples={shard_examples} "
+                            f"elapsed={time.time() - t0:.1f}s",
+                            flush=True,
+                        )
+        else:
+            for i, path in enumerate(todo, start=1):
+                part_examples, part_stats = _file_to_examples(
+                    path, agent_filter, winning_only, hold_ratio, seed, strict_amount)
+                _save_cache(cache_of[path], part_examples, part_stats, complete=True)
+                if progress_every and i % max(1, progress_every) == 0:
+                    print(f"[build] shards={i}/{len(todo)} "
+                          f"elapsed={time.time() - t0:.1f}s", flush=True)
+
+    stats = BuildStats()
+    episodes = set()
+    cache_paths = [cache_of[path] for path in paths]
+    for cache_path in cache_paths:
+        payload = _load_cache(cache_path)
+        if payload is None or not payload.get("complete", True):
+            raise SystemExit(f"incomplete BC cache shard: {cache_path}")
+        _merge_stats(stats, payload["stats"])
+        for ex in payload["examples"]:
+            episodes.add(ex.episode)
+
+    print(f"[cache] ready: shards={len(cache_paths)} records={stats.records_seen} "
+          f"examples={stats.examples} -> {cache_dir}", flush=True)
+    return CachedDataset(cache_dir, cache_paths, stats, agent_filter,
+                         winning_only, episodes)
+
+
 def split_by_episode(examples, test_frac=0.25, seed=0):
     groups = sorted({ex.episode for ex in examples})
     rng = random.Random(seed)
@@ -442,6 +569,18 @@ def split_by_episode(examples, test_frac=0.25, seed=0):
     if not train or not test:
         raise SystemExit("BC split is empty -- add more games or reduce --test-frac")
     return train, test
+
+
+def split_episode_groups(groups, test_frac=0.25, seed=0):
+    groups = sorted(groups)
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    n_test = max(1, int(round(len(groups) * test_frac))) if len(groups) > 1 else 0
+    test_groups = set(groups[:n_test])
+    train_groups = set(groups[n_test:])
+    if not train_groups or not test_groups:
+        raise SystemExit("BC split is empty -- add more games or reduce --test-frac")
+    return train_groups, test_groups
 
 
 class BCPolicy(nn.Module):
@@ -536,6 +675,54 @@ def _masked_cross_entropy(logits, labels, mask):
     return F.cross_entropy(masked, labels)
 
 
+def _train_batch(model, batch_examples, optimizer, device):
+    batch = _tensor_batch(batch_examples, device)
+    planet_h, ctx = model.encode(batch)
+    loss = torch.zeros((), device=device)
+    decisions = 0
+    max_steps = max(len(ex.labels) for ex in batch_examples)
+    for step in range(max_steps):
+        idxs = [i for i, ex in enumerate(batch_examples) if step < len(ex.labels)]
+        if not idxs:
+            continue
+        idx_t = torch.tensor(idxs, device=device)
+        labels = [batch_examples[i].labels[step] for i in idxs]
+        stop_y = torch.tensor([d.stop for d in labels], dtype=torch.float32, device=device)
+        stop_state = torch.tensor(
+            np.stack([d.step_scalars for d in labels]), device=device)
+        loss = loss + F.binary_cross_entropy_with_logits(
+            model.stop_logits(ctx[idx_t], stop_state), stop_y)
+        decisions += len(labels)
+
+        launch_positions = [j for j, d in enumerate(labels) if d.stop == 0]
+        if not launch_positions:
+            continue
+        li = torch.tensor([idxs[j] for j in launch_positions], device=device)
+        launch = [labels[j] for j in launch_positions]
+        src_y = torch.tensor([d.source for d in launch], device=device)
+        tgt_y = torch.tensor([d.target for d in launch], device=device)
+        amt_y = torch.tensor([d.amount for d in launch], device=device)
+        src_mask = torch.tensor(np.stack([d.source_mask for d in launch]), device=device)
+        tgt_mask = torch.tensor(np.stack([d.target_mask for d in launch]), device=device)
+        amt_mask = torch.tensor(np.stack([d.amount_mask for d in launch]), device=device)
+        src_committed = torch.tensor(
+            np.stack([d.step_committed for d in launch]), device=device)
+
+        src_logits = model.source_logits(planet_h[li], ctx[li], src_committed)
+        loss = loss + _masked_cross_entropy(src_logits, src_y, src_mask)
+        tgt_logits = model.target_logits(planet_h[li], ctx[li], batch["edges"][li], src_y)
+        loss = loss + _masked_cross_entropy(tgt_logits, tgt_y, tgt_mask)
+        amt_logits = model.amount_logits(
+            planet_h[li], ctx[li], batch["edges"][li], src_y, tgt_y)
+        loss = loss + _masked_cross_entropy(amt_logits, amt_y, amt_mask)
+
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    return float(loss.detach().cpu()), max(1, decisions)
+
+
 def train_epoch(model, examples, optimizer, device, batch_size, seed):
     model.train()
     rng = random.Random(seed)
@@ -544,117 +731,207 @@ def train_epoch(model, examples, optimizer, device, batch_size, seed):
     total_loss = total_decisions = 0
     for start in range(0, len(order), batch_size):
         batch_examples = order[start:start + batch_size]
-        batch = _tensor_batch(batch_examples, device)
-        planet_h, ctx = model.encode(batch)
-        loss = torch.zeros((), device=device)
-        decisions = 0
-        max_steps = max(len(ex.labels) for ex in batch_examples)
-        for step in range(max_steps):
-            idxs = [i for i, ex in enumerate(batch_examples) if step < len(ex.labels)]
-            if not idxs:
-                continue
-            idx_t = torch.tensor(idxs, device=device)
-            labels = [batch_examples[i].labels[step] for i in idxs]
-            stop_y = torch.tensor([d.stop for d in labels], dtype=torch.float32, device=device)
-            stop_state = torch.tensor(
-                np.stack([d.step_scalars for d in labels]), device=device)
-            loss = loss + F.binary_cross_entropy_with_logits(
-                model.stop_logits(ctx[idx_t], stop_state), stop_y)
-            decisions += len(labels)
-
-            launch_positions = [j for j, d in enumerate(labels) if d.stop == 0]
-            if not launch_positions:
-                continue
-            li = torch.tensor([idxs[j] for j in launch_positions], device=device)
-            launch = [labels[j] for j in launch_positions]
-            src_y = torch.tensor([d.source for d in launch], device=device)
-            tgt_y = torch.tensor([d.target for d in launch], device=device)
-            amt_y = torch.tensor([d.amount for d in launch], device=device)
-            src_mask = torch.tensor(np.stack([d.source_mask for d in launch]), device=device)
-            tgt_mask = torch.tensor(np.stack([d.target_mask for d in launch]), device=device)
-            amt_mask = torch.tensor(np.stack([d.amount_mask for d in launch]), device=device)
-            src_committed = torch.tensor(
-                np.stack([d.step_committed for d in launch]), device=device)
-
-            src_logits = model.source_logits(planet_h[li], ctx[li], src_committed)
-            loss = loss + _masked_cross_entropy(src_logits, src_y, src_mask)
-            tgt_logits = model.target_logits(planet_h[li], ctx[li], batch["edges"][li], src_y)
-            loss = loss + _masked_cross_entropy(tgt_logits, tgt_y, tgt_mask)
-            amt_logits = model.amount_logits(
-                planet_h[li], ctx[li], batch["edges"][li], src_y, tgt_y)
-            loss = loss + _masked_cross_entropy(amt_logits, amt_y, amt_mask)
-
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        total_loss += float(loss.detach().cpu())
-        total_decisions += max(1, decisions)
+        loss, decisions = _train_batch(model, batch_examples, optimizer, device)
+        total_loss += loss
+        total_decisions += decisions
     return total_loss / max(1, total_decisions)
+
+
+def _iter_cached_batches(cache_paths, groups, batch_size, seed=None, shuffle=True):
+    paths = list(cache_paths)
+    rng = random.Random(seed)
+    if shuffle:
+        rng.shuffle(paths)
+    batch = []
+    for cache_path in paths:
+        payload = _load_cache(cache_path)
+        shard = [ex for ex in payload["examples"] if ex.episode in groups]
+        if shuffle:
+            rng.shuffle(shard)
+        for ex in shard:
+            batch.append(ex)
+            if len(batch) >= batch_size:
+                yield batch
+                batch = []
+    if batch:
+        yield batch
+
+
+def train_epoch_cached(model, cache_paths, train_groups, optimizer, device,
+                       batch_size, seed):
+    model.train()
+    total_loss = total_decisions = 0
+    for batch_examples in _iter_cached_batches(
+            cache_paths, train_groups, batch_size, seed=seed, shuffle=True):
+        loss, decisions = _train_batch(model, batch_examples, optimizer, device)
+        total_loss += loss
+        total_decisions += decisions
+    return total_loss / max(1, total_decisions)
+
+
+def _new_eval_stats():
+    return {
+        "stop_correct": 0, "stop_total": 0,
+        "source_correct": 0, "target_correct": 0, "amount_correct": 0,
+        "launch_exact": 0, "launch_total": 0,
+        "stop_probs": [], "stop_labels": [], "stop_contexts": [], "stop_steps": [],
+        "phase": {ph: {"target_correct": 0, "launch_total": 0} for ph in phase.PHASES},
+    }
+
+
+def _eval_batch(model, batch_examples, device, stats):
+    batch = _tensor_batch(batch_examples, device)
+    planet_h, ctx = model.encode(batch)
+    max_steps = max(len(ex.labels) for ex in batch_examples)
+    for step in range(max_steps):
+        idxs = [i for i, ex in enumerate(batch_examples) if step < len(ex.labels)]
+        idx_t = torch.tensor(idxs, device=device)
+        labels = [batch_examples[i].labels[step] for i in idxs]
+        stop_state = torch.tensor(
+            np.stack([d.step_scalars for d in labels]), device=device)
+        stop_probs = torch.sigmoid(
+            model.stop_logits(ctx[idx_t], stop_state)).cpu().numpy()
+        stop_pred = stop_probs >= 0.5
+        for pred, prob, d in zip(stop_pred, stop_probs, labels):
+            stats["stop_correct"] += int(int(pred) == d.stop)
+            stats["stop_total"] += 1
+            step_idx = int(round(float(d.step_scalars[0]) * config.K_MAX_LAUNCHES))
+            step_idx = max(0, min(config.K_MAX_LAUNCHES, step_idx))
+            stats["stop_probs"].append(float(prob))
+            stats["stop_labels"].append(int(d.stop))
+            stats["stop_contexts"].append(_stop_context(step_idx, int(d.stop)))
+            stats["stop_steps"].append(step_idx)
+
+        for local_i, d in zip(idxs, labels):
+            if d.stop:
+                continue
+            one = torch.tensor([local_i], device=device)
+            src_mask = torch.tensor(d.source_mask[None, :], device=device)
+            tgt_mask = torch.tensor(d.target_mask[None, :], device=device)
+            amt_mask = torch.tensor(d.amount_mask[None, :], device=device)
+            src_committed = torch.tensor(d.step_committed[None, :], device=device)
+            src_logits = model.source_logits(planet_h[one], ctx[one], src_committed)
+            src_pred = int(src_logits.masked_fill(~src_mask, -1e9).argmax(dim=-1).item())
+            tgt_logits = model.target_logits(
+                planet_h[one], ctx[one], batch["edges"][one],
+                torch.tensor([d.source], device=device))
+            tgt_pred = int(tgt_logits.masked_fill(~tgt_mask, -1e9).argmax(dim=-1).item())
+            amt_logits = model.amount_logits(
+                planet_h[one], ctx[one], batch["edges"][one],
+                torch.tensor([d.source], device=device),
+                torch.tensor([d.target], device=device))
+            amt_pred = int(amt_logits.masked_fill(~amt_mask, -1e9).argmax(dim=-1).item())
+            src_ok = src_pred == d.source
+            tgt_ok = tgt_pred == d.target
+            amt_ok = amt_pred == d.amount
+            stats["source_correct"] += int(src_ok)
+            stats["target_correct"] += int(tgt_ok)
+            stats["amount_correct"] += int(amt_ok)
+            stats["launch_exact"] += int(src_ok and tgt_ok and amt_ok)
+            stats["launch_total"] += 1
+            ph = batch_examples[local_i].phase
+            if ph in stats["phase"]:
+                stats["phase"][ph]["target_correct"] += int(tgt_ok)
+                stats["phase"][ph]["launch_total"] += 1
 
 
 def evaluate(model, examples, device, batch_size):
     model.eval()
-    stats = {
-        "stop_correct": 0, "stop_total": 0,
-        "source_correct": 0, "target_correct": 0, "amount_correct": 0,
-        "launch_exact": 0, "launch_total": 0,
-        "phase": {ph: {"target_correct": 0, "launch_total": 0} for ph in phase.PHASES},
-    }
+    stats = _new_eval_stats()
     with torch.no_grad():
         for start in range(0, len(examples), batch_size):
-            batch_examples = examples[start:start + batch_size]
-            batch = _tensor_batch(batch_examples, device)
-            planet_h, ctx = model.encode(batch)
-            max_steps = max(len(ex.labels) for ex in batch_examples)
-            for step in range(max_steps):
-                idxs = [i for i, ex in enumerate(batch_examples) if step < len(ex.labels)]
-                idx_t = torch.tensor(idxs, device=device)
-                labels = [batch_examples[i].labels[step] for i in idxs]
-                stop_state = torch.tensor(
-                    np.stack([d.step_scalars for d in labels]), device=device)
-                stop_pred = (torch.sigmoid(
-                    model.stop_logits(ctx[idx_t], stop_state)) >= 0.5).cpu().numpy()
-                for pred, d in zip(stop_pred, labels):
-                    stats["stop_correct"] += int(int(pred) == d.stop)
-                    stats["stop_total"] += 1
-
-                for local_i, d in zip(idxs, labels):
-                    if d.stop:
-                        continue
-                    one = torch.tensor([local_i], device=device)
-                    src_mask = torch.tensor(d.source_mask[None, :], device=device)
-                    tgt_mask = torch.tensor(d.target_mask[None, :], device=device)
-                    amt_mask = torch.tensor(d.amount_mask[None, :], device=device)
-                    src_committed = torch.tensor(d.step_committed[None, :], device=device)
-                    src_logits = model.source_logits(planet_h[one], ctx[one], src_committed)
-                    src_pred = int(src_logits.masked_fill(~src_mask, -1e9).argmax(dim=-1).item())
-                    tgt_logits = model.target_logits(
-                        planet_h[one], ctx[one], batch["edges"][one],
-                        torch.tensor([d.source], device=device))
-                    tgt_pred = int(tgt_logits.masked_fill(~tgt_mask, -1e9).argmax(dim=-1).item())
-                    amt_logits = model.amount_logits(
-                        planet_h[one], ctx[one], batch["edges"][one],
-                        torch.tensor([d.source], device=device),
-                        torch.tensor([d.target], device=device))
-                    amt_pred = int(amt_logits.masked_fill(~amt_mask, -1e9).argmax(dim=-1).item())
-                    src_ok = src_pred == d.source
-                    tgt_ok = tgt_pred == d.target
-                    amt_ok = amt_pred == d.amount
-                    stats["source_correct"] += int(src_ok)
-                    stats["target_correct"] += int(tgt_ok)
-                    stats["amount_correct"] += int(amt_ok)
-                    stats["launch_exact"] += int(src_ok and tgt_ok and amt_ok)
-                    stats["launch_total"] += 1
-                    ph = batch_examples[local_i].phase
-                    if ph in stats["phase"]:
-                        stats["phase"][ph]["target_correct"] += int(tgt_ok)
-                        stats["phase"][ph]["launch_total"] += 1
+            _eval_batch(model, examples[start:start + batch_size], device, stats)
     return _rates(stats)
+
+
+def evaluate_cached(model, cache_paths, groups, device, batch_size):
+    model.eval()
+    stats = _new_eval_stats()
+    with torch.no_grad():
+        for batch_examples in _iter_cached_batches(
+                cache_paths, groups, batch_size, shuffle=False):
+            _eval_batch(model, batch_examples, device, stats)
+    return _rates(stats)
+
+
+def count_cached_examples(cache_paths, groups):
+    total = 0
+    for cache_path in cache_paths:
+        payload = _load_cache(cache_path)
+        total += sum(1 for ex in payload["examples"] if ex.episode in groups)
+    return total
 
 
 def _rate(num, den):
     return num / den if den else float("nan")
+
+
+def _stop_context(step_idx, stop):
+    if step_idx == 0:
+        return "hold" if stop else "first_launch"
+    return "terminal_stop" if stop else "continue"
+
+
+def _summary(values):
+    if not values:
+        return {"n": 0}
+    arr = np.asarray(values, dtype=np.float64)
+    return {
+        "n": int(arr.size),
+        "mean": float(arr.mean()),
+        "p10": float(np.percentile(arr, 10)),
+        "p50": float(np.percentile(arr, 50)),
+        "p90": float(np.percentile(arr, 90)),
+    }
+
+
+def _best_stop_threshold(probs, labels):
+    if not probs:
+        return {"threshold": float("nan"), "acc": float("nan")}
+    p = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.int32)
+    ordered = sorted(set(float(x) for x in p))
+    candidates = [0.0, 1.0, 0.5, 0.9, 0.95, 0.99]
+    candidates.extend((a + b) / 2.0 for a, b in zip(ordered, ordered[1:]))
+    best_t, best_acc = 0.5, -1.0
+    for t in candidates:
+        acc = float(((p >= t).astype(np.int32) == y).mean())
+        if acc > best_acc:
+            best_t, best_acc = t, acc
+    return {"threshold": float(best_t), "acc": float(best_acc)}
+
+
+def _stop_diag(probs, labels, contexts, steps):
+    out = {
+        "overall": _summary(probs),
+        "best_threshold": _best_stop_threshold(probs, labels),
+        "by_context": {},
+        "by_step": {},
+        "threshold_sweep": {},
+    }
+    for name in ("hold", "first_launch", "continue", "terminal_stop"):
+        vals = [p for p, c in zip(probs, contexts) if c == name]
+        out["by_context"][name] = _summary(vals)
+    for step in range(config.K_MAX_LAUNCHES + 1):
+        idx = [i for i, s in enumerate(steps) if s == step]
+        if not idx:
+            continue
+        vals = [probs[i] for i in idx]
+        ys = [labels[i] for i in idx]
+        row = _summary(vals)
+        row["teacher_stop_rate"] = float(np.mean(ys))
+        row["acc_at_0.5"] = float(
+            np.mean((np.asarray(vals) >= 0.5) == np.asarray(ys, dtype=bool)))
+        out["by_step"][str(step)] = row
+    p = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.int32)
+    for t in (0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99):
+        pred = (p >= t).astype(np.int32)
+        out["threshold_sweep"][f"{t:g}"] = {
+            "acc": float((pred == y).mean()) if len(y) else float("nan"),
+            "pred_stop_rate": float(pred.mean()) if len(pred) else float("nan"),
+        }
+    return out
 
 
 def _rates(stats):
@@ -669,6 +946,10 @@ def _rates(stats):
         "stop_total": stats["stop_total"],
         "phase_target_acc": {},
     }
+    if stats.get("stop_probs"):
+        out["stop_diag"] = _stop_diag(
+            stats["stop_probs"], stats["stop_labels"],
+            stats["stop_contexts"], stats["stop_steps"])
     for ph, s in stats["phase"].items():
         out["phase_target_acc"][ph] = _rate(s["target_correct"], s["launch_total"])
     return out
@@ -681,6 +962,32 @@ def _print_metrics(prefix, metrics):
         f"amt={metrics['amount_acc']:.1%} exact={metrics['launch_exact']:.1%} "
         f"launches={metrics['launch_total']} stops={metrics['stop_total']}"
     )
+    diag = metrics.get("stop_diag")
+    if diag:
+        best = diag["best_threshold"]
+        ctx = diag["by_context"]
+        bits = []
+        for name in ("hold", "first_launch", "continue", "terminal_stop"):
+            row = ctx.get(name, {})
+            if row.get("n", 0):
+                bits.append(f"{name}=n{row['n']}:p50={row['p50']:.3f}")
+        print(
+            f"{prefix} stop diag: best_t={best['threshold']:.3f} "
+            f"best_acc={best['acc']:.1%} " + " ".join(bits)
+        )
+        step_bits = []
+        for step, row in diag["by_step"].items():
+            step_bits.append(
+                f"k{step}:n{row['n']}/true_stop={row['teacher_stop_rate']:.1%}"
+                f"/p50={row['p50']:.3f}/acc50={row['acc_at_0.5']:.1%}"
+            )
+        if step_bits:
+            print(f"{prefix} stop by step: " + " ".join(step_bits))
+        sweep = " ".join(
+            f"t{t}:stop={row['pred_stop_rate']:.1%}/acc={row['acc']:.1%}"
+            for t, row in diag["threshold_sweep"].items()
+        )
+        print(f"{prefix} stop threshold sweep: {sweep}")
     phase_bits = [
         f"{ph}={acc:.1%}" for ph, acc in metrics["phase_target_acc"].items()
         if not np.isnan(acc)
@@ -695,10 +1002,11 @@ def _param_count(model):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("folder", nargs="?",
-                    help="folder of downloaded *.json episode replays")
+    ap.add_argument("folder", nargs="*",
+                    help="folder(s) of downloaded *.json episode replays; "
+                         "default: orbit-wars-episodes-*")
     ap.add_argument("--episodes", dest="episodes_folder",
-                    help="folder of downloaded *.json episode replays")
+                    help="folder or glob of downloaded *.json episode replays")
     ap.add_argument("--agent", default="winning",
                     help="'winning' (default), 'all', 'auto', or exact TeamName")
     ap.add_argument("--exclude", nargs="*", default=[])
@@ -719,6 +1027,8 @@ def main():
                     help="Disable BC example cache read/write")
     ap.add_argument("--rebuild-cache", action="store_true",
                     help="Rebuild cached BC examples even if a matching cache exists")
+    ap.add_argument("--cache-only", action="store_true",
+                    help="validate/build cache shards and exit before training")
     ap.add_argument("--test-frac", type=float, default=0.25)
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--batch-size", type=int, default=64)
@@ -729,11 +1039,9 @@ def main():
     ap.add_argument("--save", default="rl/checkpoints/bc_policy.pt")
     args = ap.parse_args()
     if args.episodes_folder:
-        if args.folder and args.folder != args.episodes_folder:
+        if args.folder:
             ap.error("provide either positional folder or --episodes, not both")
-        args.folder = args.episodes_folder
-    if not args.folder:
-        ap.error("folder is required, either positional or via --episodes")
+        args.folder = [args.episodes_folder]
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -742,23 +1050,54 @@ def main():
     if device == "auto":
         device = "cpu"
 
+    folders = _resolve_episode_folders(args.folder)
     print(
-        f"[build] folder={args.folder} agent={args.agent} hold_ratio={args.hold_ratio} "
+        f"[build] folders={folders} agent={args.agent} hold_ratio={args.hold_ratio} "
         f"workers={args.build_workers} cache={not args.no_cache}",
         flush=True,
     )
-    examples, build, selected_agent, winning_only = build_examples(
-        args.folder, agent=args.agent, min_teacher_games=args.min_teacher_games,
-        exclude=args.exclude, hold_ratio=args.hold_ratio,
-        max_records=args.max_records, seed=args.seed,
-        strict_amount=args.strict_amount, use_cache=not args.no_cache,
-        rebuild_cache=args.rebuild_cache, build_workers=args.build_workers,
-        progress_every=args.progress_every,
-        cache_save_every=args.cache_save_every,
-    )
-    if not examples:
-        raise SystemExit("no BC examples built")
-    train, test = split_by_episode(examples, test_frac=args.test_frac, seed=args.seed)
+    stream_cache = args.max_records is None and not args.no_cache
+    if args.cache_only and not stream_cache:
+        ap.error("--cache-only requires cached full-dataset mode (no --max-records/--no-cache)")
+    if stream_cache:
+        cached = prepare_cached_dataset(
+            folders, agent=args.agent,
+            min_teacher_games=args.min_teacher_games,
+            exclude=args.exclude, hold_ratio=args.hold_ratio,
+            seed=args.seed, strict_amount=args.strict_amount,
+            rebuild_cache=args.rebuild_cache, build_workers=args.build_workers,
+            progress_every=args.progress_every,
+        )
+        build = cached.stats
+        selected_agent = cached.selected_agent
+        winning_only = cached.winning_only
+        train_groups, test_groups = split_episode_groups(
+            cached.episodes, test_frac=args.test_frac, seed=args.seed)
+        train_count = count_cached_examples(cached.cache_paths, train_groups)
+        test_count = count_cached_examples(cached.cache_paths, test_groups)
+        if args.cache_only:
+            print("=== BC cache ===")
+            print(
+                f"agent={args.agent} selected={selected_agent} winning_only={winning_only} "
+                f"records_seen={build.records_seen} examples={build.examples} "
+                f"launches={build.launches} holds={build.holds}"
+            )
+            print(f"split train={train_count} test={test_count}")
+            return
+    else:
+        examples, build, selected_agent, winning_only = build_examples(
+            folders, agent=args.agent, min_teacher_games=args.min_teacher_games,
+            exclude=args.exclude, hold_ratio=args.hold_ratio,
+            max_records=args.max_records, seed=args.seed,
+            strict_amount=args.strict_amount, use_cache=not args.no_cache,
+            rebuild_cache=args.rebuild_cache, build_workers=args.build_workers,
+            progress_every=args.progress_every,
+            cache_save_every=args.cache_save_every,
+        )
+        if not examples:
+            raise SystemExit("no BC examples built")
+        train, test = split_by_episode(examples, test_frac=args.test_frac, seed=args.seed)
+        train_count, test_count = len(train), len(test)
     model = BCPolicy(hidden=args.hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
@@ -773,17 +1112,30 @@ def main():
         f"unbucketed={build.skipped_unbucketed_amount} unconfirmed={build.skipped_unconfirmed} "
         f"approx_amount={build.approximated_amount}"
     )
-    print(f"split train={len(train)} test={len(test)} device={device} "
+    print(f"split train={train_count} test={test_count} device={device} "
           f"params={_param_count(model):,}")
 
     for epoch in range(1, args.epochs + 1):
-        loss = train_epoch(model, train, opt, device, args.batch_size, args.seed + epoch)
-        metrics = evaluate(model, test, device, args.batch_size)
+        if stream_cache:
+            loss = train_epoch_cached(
+                model, cached.cache_paths, train_groups, opt, device,
+                args.batch_size, args.seed + epoch)
+            metrics = evaluate_cached(
+                model, cached.cache_paths, test_groups, device, args.batch_size)
+        else:
+            loss = train_epoch(model, train, opt, device, args.batch_size, args.seed + epoch)
+            metrics = evaluate(model, test, device, args.batch_size)
         print(f"\nepoch {epoch} loss/decision={loss:.4f}")
         _print_metrics("test", metrics)
 
-    train_metrics = evaluate(model, train, device, args.batch_size)
-    test_metrics = evaluate(model, test, device, args.batch_size)
+    if stream_cache:
+        train_metrics = evaluate_cached(
+            model, cached.cache_paths, train_groups, device, args.batch_size)
+        test_metrics = evaluate_cached(
+            model, cached.cache_paths, test_groups, device, args.batch_size)
+    else:
+        train_metrics = evaluate(model, train, device, args.batch_size)
+        test_metrics = evaluate(model, test, device, args.batch_size)
     save_dir = os.path.dirname(args.save)
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)

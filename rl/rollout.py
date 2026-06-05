@@ -148,6 +148,57 @@ def collect_vs_opponent(learner, frozen, n_games, horizon, seed, device="cpu",
                      "win_rate": float(np.mean(wins)) if wins else float("nan")}
 
 
+def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
+                   max_launches=config.K_MAX_LAUNCHES, learner_seat=0):
+    """Collect learner-seat trajectories vs a per-game-sampled opponent from `pool`.
+
+    Neural opponents (mirror/anchor) play the opponent seat via seat_models (the
+    env compiles their launches). Scripted opponents (main_agent) drive the seat
+    via the env's native `opponents=` raw-agent path; a FRESH adapter is sampled
+    per game so its pending never leaks across episodes. Only the learner seat is
+    recorded/GAE'd. Returns (samples, diag) with per-opponent-kind win-rates.
+    """
+    learner.eval()
+    opp_seat = 1 - learner_seat
+    # Two reusable envs: one with both seats controlled (neural opp), one with the
+    # opponent seat driven by env.opponents (scripted opp).
+    env_neural = OrbitWarsEnv(num_agents=2, controlled=(learner_seat, opp_seat),
+                              horizon=horizon)
+    env_scripted = OrbitWarsEnv(num_agents=2, controlled=(learner_seat,),
+                                horizon=horizon)
+    seed_rng = random.Random(seed)
+    pool_rng = random.Random(seed + 1)
+    np_rng = np.random.default_rng(seed)
+    samples = []
+    played = {"mirror": 0, "anchor": 0, "scripted": 0}        # games played per kind
+    wins = {"mirror": [], "anchor": [], "scripted": []}        # only terminated games
+
+    for g in range(n_games):
+        s = seed_rng.randrange(config.TRAIN_SEED_MAX)
+        kind, handle = pool.sample(learner, pool_rng)
+        if kind == "scripted":
+            env_scripted.opponents = {opp_seat: handle}          # fresh per game
+            seat_models = {learner_seat: learner}
+            eps, diag = _run_episode(env_scripted, seat_models, {learner_seat},
+                                     learner, np_rng, device, max_launches, s)
+            bucket = "scripted"
+        else:                                                    # neural: mirror/anchor
+            seat_models = {learner_seat: learner, opp_seat: handle}
+            eps, diag = _run_episode(env_neural, seat_models, {learner_seat}, learner,
+                                     np_rng, device, max_launches, s)
+            bucket = "mirror" if handle is learner else "anchor"
+        samples.extend(eps)
+        played[bucket] += 1
+        tr = diag["term_rewards"].get(learner_seat)              # None if truncated
+        if tr is not None:
+            wins[bucket].append(1.0 if tr > 0 else (0.5 if tr == 0 else 0.0))
+
+    win_rate = {k: (float(np.mean(v)) if v else float("nan")) for k, v in wins.items()}
+    return samples, {"games": n_games, "samples": len(samples),
+                     "played_by_kind": played, "win_rate": win_rate,
+                     "terminated_by_kind": {k: len(v) for k, v in wins.items()}}
+
+
 def rollout_stats(samples):
     """Gate-3 diagnostics: advantage distribution, value-target scale, entropy."""
     if not samples:

@@ -2,7 +2,7 @@
 
 Two compile paths, kept equivalent (see tests/test_compile_equivalence):
 
-* `action_to_moves` -- the fidelity path: build `Intent`s (rl.types) and compile
+* `action_to_moves` -- the fidelity path: build `Intent`s and compile
   with the deterministic `intents_to_moves` (rl.execution, ported from main_agent).
   Used for tests and as the contract reference.
 
@@ -16,7 +16,7 @@ is fully self-contained (no main_agent import).
 """
 from .geometry import intercept_travel_turns
 from .execution import intents_to_moves
-from .types import Intent
+from .intent_types import Intent
 
 from . import config, contract
 from .masks import TurnMasker, resolve_amount

@@ -23,7 +23,7 @@ import rl.state as rs
 import rl.tactical as rt
 import rl.geometry as rg
 import rl.execution as rex
-from rl.types import Intent as RIntent
+from rl.intent_types import Intent as RIntent
 from rl.pending import PendingFleets as RPend
 from rl import featurize as rf
 

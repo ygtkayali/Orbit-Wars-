@@ -14,22 +14,34 @@ from "is the BC policy preserved." The critic still ingests fleet tokens, so it
 prices in-flight fleets -- a launch's payoff shows up in V the moment the
 inbound-capturing fleet enters the state.
 
-Value target = the position-level value V_env (NOT the PBRS drift): true terminal
--> env +/-1 with V(terminal)=0; truncation -> bootstrap with Phi_win(s_N). This is
-the form roadmap section 5 specifies and is far more learnable than the telescoped
-drift (the bootstrap-0 form gave EV ~0.02; the level form ~0.33 even with a linear
-probe). The gate is held-out explained variance EV > ~0.5, grouped by game (both
-paired self-play seats -- same map, swapped sides -- kept together so seed luck
-cancels rather than inflating the metric).
+Two value targets (`--target`):
+- "level_v_env" (gate #2): the position-level value V_env (NOT the PBRS drift):
+  true terminal -> env +/-1 with V(terminal)=0; truncation -> bootstrap Phi_win(s_N).
+  Far more learnable than the telescoped drift (bootstrap-0 gave EV ~0.02; level
+  ~0.33 with a linear probe, ~0.75 trained). Gate: held-out EV > ~0.5.
+- "shaped" (Pre-step 0 / league): the PBRS *shaped* value, so the critic predicts
+  the same quantity the shaped-reward GAE will bootstrap (the consistency
+  requirement before actor PPO with shaping on). With Phi(terminal)=0 the shaped
+  return telescopes to G_shaped(s) = G_level_env(s) - Phi(s), so it is the level
+  target minus the frozen potential at each kept state. Run it at full horizon
+  (--horizon 0) so the critic is in-distribution for the league. Shaped targets are
+  residuals (+ opponent variance) => lower absolute EV; gate is ~0.4 ("non-garbage")
+  plus the residual-by-bin calibration check (flat offset ok, swings = miscalibrated).
+
+EV is grouped by game (both paired self-play seats -- same map, swapped sides --
+kept together so seed luck cancels rather than inflating the metric).
 
 Phi (Phi_win, the calibrated P(win) model) is loaded frozen and used consistently
 as the env shaping potential and the truncation bootstrap; it is never the live
 critic (that would be circular).
 """
 import argparse
+import multiprocessing as mp
 import os
 import random
+import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import torch
@@ -185,25 +197,35 @@ def _subsample_indices(length, max_steps):
 
 @torch.no_grad()
 def _self_play_episode(env, model, win_potential, device, np_rng, seed,
-                       max_steps_per_seat=None):
-    """Roll one BC self-play game; return per-seat (critic-tensors, level-returns).
+                       max_steps_per_seat=None, target_mode="level_v_env"):
+    """Roll one BC self-play game; return per-seat (critic-tensors, returns).
 
     Both seats are played by the shared BC actor on the *same map* -- inherently
     paired/antithetic (same seed, swapped sides), so keeping both and grouping by
     game cancels seed luck in the EV metric.
 
-    `win_potential` (Phi_win) is consulted *only* to bootstrap a truncated cut
-    state; terminal-reaching games never call it. The env's own (cheap Phi0)
-    shaping is unused by the level target, so Phi_win stays out of the per-step
-    hot loop (roadmap E3: keep the expensive feature off the rollout path).
+    `target_mode`:
+    - "level_v_env" (gate #2): targets are the position-level value V_env (terminal
+      +/-1 with V(terminal)=0; truncation bootstraps Phi_win(s_N)). `win_potential`
+      (Phi_win) is consulted *only* for the truncation bootstrap; terminal-reaching
+      games never call it, so Phi_win stays out of the hot loop (roadmap E3).
+    - "shaped" (Pre-step 0 / league): targets are the PBRS *shaped* value. With
+      Phi(terminal)=0 the discounted shaped return telescopes to
+      `G_shaped(s_t) = G_level_env(s_t) - Phi(s_t)`, so the shaped target is the
+      level target minus the frozen potential at each state. Phi is evaluated only
+      on the *kept* subsampled rows (<= max_steps_per_seat), so it still stays off
+      the per-turn path. This makes the critic predict shaped value, which is the
+      consistency requirement for feeding shaped rewards into GAE.
 
     Returns are computed over the *full* trajectory, then only a subsample of
     rows (`max_steps_per_seat`) is kept -- bounding memory and cutting the heavy
     within-game correlation that drove the overfit.
     """
+    shaped = target_mode == "shaped"
     obs = env.reset(seed=seed)
     rows = {p: {"planets": [], "planet_mask": [], "fleets": [], "fleet_mask": [],
                 "glob": []} for p in env.controlled}
+    gs_rows = {p: [] for p in env.controlled}      # only populated for shaped
     done = False
     info = {}
     while not done:
@@ -213,8 +235,10 @@ def _self_play_episode(env, model, win_potential, device, np_rng, seed,
             rows[p]["planets"].append(t.planets)
             rows[p]["planet_mask"].append(t.planet_mask)
             rows[p]["fleets"].append(t.fleets)
-            rows[p]["fleet_mask"].append(t.fleet_mask)
             rows[p]["glob"].append(t.glob)
+            rows[p]["fleet_mask"].append(t.fleet_mask)
+            if shaped:
+                gs_rows[p].append(po.gs)
             actions[p] = bc_policy.act(po, model, device=device, greedy=False,
                                        rng=np_rng)
         obs, _shaped, done, info = env.step(actions)
@@ -227,25 +251,39 @@ def _self_play_episode(env, model, win_potential, device, np_rng, seed,
             continue
         term_r = float(info["terminal_reward"][p]) if terminal else 0.0
         phi_final = 0.0 if terminal else float(win_potential(obs[p].gs))
-        returns = np.asarray(
+        level = np.asarray(
             _level_returns(length, config.GAMMA, terminal, term_r, phi_final),
             dtype=np.float32)
         keep = _subsample_indices(length, max_steps_per_seat)
+        if shaped:
+            # G_shaped(s_t) = G_level_env(s_t) - Phi(s_t) (PBRS telescoping,
+            # Phi(terminal)=0). Phi only on the kept rows -> off the hot loop.
+            phi_kept = np.asarray([float(win_potential(gs_rows[p][i])) for i in keep],
+                                  dtype=np.float32)
+            returns = level[keep] - phi_kept
+            assert np.all(np.abs(returns) <= 2.0 + 1e-6), \
+                "shaped target left [-2,2] (|level|<=1, |Phi|<=1)"
+        else:
+            returns = level[keep]
         arrays = {k: np.stack(v)[keep].astype(
             np.float32 if k in ("planets", "fleets", "glob") else bool)
             for k, v in rows[p].items()}
-        episodes.append((arrays, returns[keep]))
+        episodes.append((arrays, returns))
     return episodes, info
 
 
 def collect_value_dataset(model, win_potential, device, games, horizon, seed,
-                          max_steps_per_seat=None, log_every=20):
+                          max_steps_per_seat=None, log_every=20,
+                          target_mode="level_v_env"):
     """Collect BC self-play games as per-game lists of (critic-arrays, returns).
 
     One env reused across games; seeds drawn from the train band (never eval).
     `horizon <= 0` => no cap (games run to engine termination at <=500, so the
-    level target is the real +/-1 outcome). The env uses cheap analytic Phi0 for
-    its (unused) shaping; Phi_win is consulted only for the truncation bootstrap.
+    level target is the real +/-1 outcome -- the league/full-horizon setting).
+    `target_mode` selects level V_env vs shaped value (see `_self_play_episode`).
+    The env uses cheap analytic Phi0 for its (unused) shaping; the frozen Phi_win
+    is consulted for the truncation bootstrap and, in shaped mode, for the kept-row
+    potential subtraction.
     """
     cap = horizon if (horizon and horizon > 0) else None
     env = OrbitWarsEnv(num_agents=2, controlled=(0, 1), horizon=cap)
@@ -256,7 +294,8 @@ def collect_value_dataset(model, win_potential, device, games, horizon, seed,
     for g in range(games):
         s = seed_rng.randrange(config.TRAIN_SEED_MAX)
         eps, info = _self_play_episode(env, model, win_potential, device, np_rng, s,
-                                       max_steps_per_seat=max_steps_per_seat)
+                                       max_steps_per_seat=max_steps_per_seat,
+                                       target_mode=target_mode)
         if eps:
             games_data.append(eps)
         terminal_games += int(not info.get("truncated", False))
@@ -264,6 +303,71 @@ def collect_value_dataset(model, win_potential, device, games, horizon, seed,
             n_steps = sum(r.shape[0] for game in games_data for _, r in game)
             print(f"[collect] games={g + 1}/{games} kept={len(games_data)} "
                   f"steps={n_steps} terminal={terminal_games}", flush=True)
+    return games_data
+
+
+def _collect_worker(args):
+    """One worker process: load the BC actor + Phi_win locally, play a seed chunk.
+
+    The policy lives in the worker (only numpy (arrays, returns) cross the process
+    boundary -- never GameState/tensors per step), mirroring vec_env's runner. CPU
+    + single-threaded torch so N workers don't oversubscribe the cores.
+    """
+    (seeds, bc_path, pwin_path, horizon, max_steps_per_seat,
+     target_mode, worker_seed) = args
+    torch.set_num_threads(1)
+    model, _ = load_actor_critic(bc_path, device="cpu")
+    model.eval()
+    potential, _ = load_potential(pwin_path)
+    cap = horizon if (horizon and horizon > 0) else None
+    env = OrbitWarsEnv(num_agents=2, controlled=(0, 1), horizon=cap)
+    np_rng = np.random.default_rng(worker_seed)
+    games_data, terminal_games = [], 0
+    for s in seeds:
+        eps, info = _self_play_episode(env, model, potential, "cpu", np_rng, s,
+                                       max_steps_per_seat=max_steps_per_seat,
+                                       target_mode=target_mode)
+        if eps:
+            games_data.append(eps)
+        terminal_games += int(not info.get("truncated", False))
+    return games_data, terminal_games
+
+
+def collect_value_dataset_parallel(bc_path, pwin_path, games, horizon, seed,
+                                   max_steps_per_seat=None,
+                                   target_mode="level_v_env", workers=None):
+    """Parallel `collect_value_dataset`: same per-game (arrays, returns) output,
+    fanned across worker processes. Seeds are drawn once in the parent (one
+    Random(seed)) then chunked, so the seed set is reproducible regardless of
+    worker count; each worker gets its own deterministic actor RNG. Workers reload
+    the BC actor + Phi_win from disk (paths, not pickled live objects).
+    """
+    workers = workers or os.cpu_count() or 1
+    seed_rng = random.Random(seed)
+    seeds = [seed_rng.randrange(config.TRAIN_SEED_MAX) for _ in range(games)]
+    chunks = [seeds[i::workers] for i in range(workers)]
+    args = [(c, bc_path, pwin_path, horizon, max_steps_per_seat, target_mode,
+             seed + 1 + i) for i, c in enumerate(chunks) if c]
+
+    t0 = time.time()
+    games_data, terminal_games = [], 0
+    if len(args) == 1:
+        gd, tg = _collect_worker(args[0])
+        games_data, terminal_games = gd, tg
+    else:
+        # spawn (not fork): the parent has already started torch/kaggle threads,
+        # and fork-after-threads deadlocks the child. Workers reload from disk, so
+        # a fresh interpreter per worker is correct anyway.
+        with ProcessPoolExecutor(max_workers=len(args),
+                                 mp_context=mp.get_context("spawn")) as ex:
+            for gd, tg in ex.map(_collect_worker, args):
+                games_data.extend(gd)
+                terminal_games += tg
+    wall = time.time() - t0
+    n_steps = sum(r.shape[0] for game in games_data for _, r in game)
+    print(f"[collect] done games={len(games_data)}/{games} kept_steps={n_steps} "
+          f"terminal={terminal_games} workers={len(args)} "
+          f"wall={wall:.0f}s ({games / wall * 3600:.0f} games/hr)", flush=True)
     return games_data
 
 
@@ -291,14 +395,43 @@ def _concat_games(games):
 
 
 @torch.no_grad()
-def _eval_value(model, arrays, returns, device, batch_size):
+def _predict_value(model, arrays, returns, device, batch_size):
+    """Critic predictions over all rows -> array[N] aligned with `returns`."""
     model.eval()
     preds = []
     n = returns.shape[0]
     for start in range(0, n, batch_size):
         idx = np.arange(start, min(start + batch_size, n))
         preds.append(model.value(_batch_from_arrays(arrays, idx, device)).cpu().numpy())
-    return _explained_variance(returns, np.concatenate(preds))
+    return np.concatenate(preds)
+
+
+@torch.no_grad()
+def _eval_value(model, arrays, returns, device, batch_size):
+    return _explained_variance(returns, _predict_value(model, arrays, returns,
+                                                        device, batch_size))
+
+
+def _residual_bins(preds, returns, n_bins=10):
+    """Mean residual (target - V) per predicted-value bin (the review's calibration
+    sanity check). A roughly constant residual across bins => a global offset the
+    online critic will absorb (proceed); a residual that swings with the bin =>
+    state-dependent miscalibration. Returns a list of per-bin dicts.
+    """
+    preds = np.asarray(preds, dtype=np.float64)
+    returns = np.asarray(returns, dtype=np.float64)
+    resid = returns - preds
+    order = np.argsort(preds)
+    bins = np.array_split(order, min(n_bins, max(1, len(order))))
+    out = []
+    for b in bins:
+        if b.size == 0:
+            continue
+        out.append({"v_mean": float(preds[b].mean()),
+                    "resid_mean": float(resid[b].mean()),
+                    "resid_std": float(resid[b].std()),
+                    "count": int(b.size)})
+    return out
 
 
 def warmstart_value(model, games, device, steps, batch_size, lr, seed,
@@ -357,8 +490,9 @@ def warmstart_value(model, games, device, steps, batch_size, lr, seed,
 
     if best_state is not None:                     # restore early-stop best
         model.critic.load_state_dict(best_state)
+    test_preds = _predict_value(model, test_arr, test_ret, device, batch_size)
     ev_train = _eval_value(model, train_arr, train_ret, device, batch_size)
-    ev_test = _eval_value(model, test_arr, test_ret, device, batch_size)
+    ev_test = _explained_variance(test_ret, test_preds)
     return {
         "ev_train": ev_train, "ev_test": ev_test, "best_ev": best_ev,
         "best_step": best_step, "final_mse": last_loss,
@@ -366,6 +500,7 @@ def warmstart_value(model, games, device, steps, batch_size, lr, seed,
         "test_steps_total": int(test_ret.shape[0]),
         "train_games": len(train_games), "test_games": len(test_games),
         "return_mean": float(train_ret.mean()), "return_std": float(train_ret.std()),
+        "residual_bins": _residual_bins(test_preds, test_ret),
     }
 
 
@@ -375,11 +510,16 @@ def main():
                     help="BC checkpoint to warm-start the actor from")
     ap.add_argument("--pwin", default=_DEFAULT_PWIN,
                     help="frozen Phi_win (calibrated P(win)) model for the potential")
+    ap.add_argument("--target", choices=("level_v_env", "shaped"),
+                    default="level_v_env",
+                    help="value target: level_v_env (gate #2) or shaped (Pre-step "
+                         "0 / league: G_level - Phi(s); critic predicts shaped "
+                         "value). shaped pairs with --horizon 0 (full horizon).")
     ap.add_argument("--games", type=int, default=200,
                     help="BC self-play games to collect for the value regression")
     ap.add_argument("--horizon", type=int, default=40,
                     help="curriculum horizon cap (<=0 => no cap; truncation "
-                         "bootstraps Phi_win(s_N))")
+                         "bootstraps Phi_win(s_N)). Use 0 for the shaped league run.")
     ap.add_argument("--max-steps-per-seat", type=int, default=64,
                     help="cap kept states per seat/game (bounds RAM on long games; "
                          "0 => keep all)")
@@ -390,6 +530,11 @@ def main():
                     help="critic weight decay (overfit guard)")
     ap.add_argument("--test-frac", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=1,
+                    help="parallel collection worker processes (1 => in-process; "
+                         "0 => os.cpu_count(); use ~physical cores to avoid "
+                         "hyperthread oversubscription). Critic training stays "
+                         "single-process.")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--save", default="rl/checkpoints/actor_critic.pt")
     args = ap.parse_args()
@@ -410,10 +555,19 @@ def main():
           f"(critic={n_critic:,}) Phi_win={pwin_used} device={device}", flush=True)
 
     print(f"[collect] {args.games} self-play games horizon={args.horizon} "
-          f"max_steps_per_seat={args.max_steps_per_seat}", flush=True)
-    games = collect_value_dataset(model, potential, device, args.games,
-                                  args.horizon, args.seed,
-                                  max_steps_per_seat=args.max_steps_per_seat or None)
+          f"target={args.target} max_steps_per_seat={args.max_steps_per_seat} "
+          f"workers={args.workers}", flush=True)
+    if args.workers == 1:
+        games = collect_value_dataset(model, potential, device, args.games,
+                                      args.horizon, args.seed,
+                                      max_steps_per_seat=args.max_steps_per_seat or None,
+                                      target_mode=args.target)
+    else:
+        games = collect_value_dataset_parallel(
+            args.bc, pwin_used, args.games, args.horizon, args.seed,
+            max_steps_per_seat=args.max_steps_per_seat or None,
+            target_mode=args.target,
+            workers=(None if args.workers <= 0 else args.workers))
     if not games:
         raise SystemExit("no games collected")
 
@@ -421,15 +575,24 @@ def main():
                               args.lr, args.seed, test_frac=args.test_frac,
                               weight_decay=args.weight_decay)
 
-    print("\n=== value warm-start (EV gate #2) ===")
-    print(f"target=level V_env  return mean={metrics['return_mean']:.4f} "
+    # shaped targets are residuals (G_level - Phi) + opponent variance, so absolute
+    # EV runs lower than the level gate -- the bar is "non-garbage" (~0.4), not 0.5.
+    gate = 0.4 if args.target == "shaped" else 0.5
+    label = "Pre-step 0 / league shaped" if args.target == "shaped" else "EV gate #2"
+    print(f"\n=== value warm-start ({label}) ===")
+    print(f"target={args.target}  return mean={metrics['return_mean']:.4f} "
           f"std={metrics['return_std']:.4f}  final_mse={metrics['final_mse']:.4f}")
     print(f"games train/test={metrics['train_games']}/{metrics['test_games']}  "
           f"steps train/test={metrics['train_steps_total']}/{metrics['test_steps_total']}")
     print(f"explained variance (early-stop best @{metrics['best_step']}): "
           f"train={metrics['ev_train']:.3f} test={metrics['ev_test']:.3f}  "
-          f"(gate: test_EV > ~0.5)")
-    print("GATE PASS" if metrics["ev_test"] > 0.5 else "GATE NOT MET -- fix before PPO")
+          f"(gate: test_EV > ~{gate})")
+    print("residual (target-V) by predicted-V bin -- flat => global offset (ok); "
+          "swings => state-dependent miscalibration:")
+    for b in metrics["residual_bins"]:
+        print(f"  V~{b['v_mean']:+.3f}  resid={b['resid_mean']:+.4f} "
+              f"+/-{b['resid_std']:.3f}  n={b['count']}")
+    print("GATE PASS" if metrics["ev_test"] > gate else "GATE NOT MET -- fix before PPO")
 
     save_dir = os.path.dirname(args.save)
     if save_dir:
@@ -444,7 +607,7 @@ def main():
         "warmstart_config": {
             "games": args.games, "horizon": args.horizon, "steps": args.steps,
             "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed,
-            "target": "level_v_env",
+            "target": args.target,
         },
     }, args.save)
     print(f"\nsaved -> {args.save}")

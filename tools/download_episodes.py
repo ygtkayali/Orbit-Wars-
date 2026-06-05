@@ -14,21 +14,26 @@ Usage:
 """
 import argparse
 import concurrent.futures
+import email.utils
 import importlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
+from datetime import datetime, timezone
 
 DEFAULT_DATASET = "kaggle/orbit-wars-episodes-2026-06-02"
 DEFAULT_OUTPUT = "orbit-wars-episodes-2026-06-02"
 KAGGLE_JSON = os.path.expanduser("~/.kaggle/kaggle.json")
 DOWNLOAD_URL = "https://www.kaggle.com/api/v1/datasets/download/{dataset}/{file_name}"
 VALID_PLAYER_COUNTS = (2, 4)
+RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 def ensure_package(name, required=True):
@@ -143,10 +148,49 @@ def move_paths(paths, output_dir):
     return moved
 
 
-def download_one(session, auth, dataset, file_name, output_dir):
+def retry_after_seconds(value):
+    """Parse a Retry-After header value into seconds, if possible."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def retry_delay(response, attempt, base_delay, max_delay):
+    """Return the delay before retrying a rate-limited or transient request."""
+    header_delay = retry_after_seconds(response.headers.get("Retry-After"))
+    if header_delay is not None:
+        return min(max_delay, header_delay)
+    exponential = min(max_delay, base_delay * (2 ** attempt))
+    return exponential + random.uniform(0.0, min(1.0, exponential * 0.1))
+
+
+def download_one(session, auth, dataset, file_name, output_dir,
+                 retries, retry_base_delay, retry_max_delay, request_delay):
     """Fetch a single dataset file via the REST API, unzipping if served as a zip."""
     url = DOWNLOAD_URL.format(dataset=dataset, file_name=file_name)
-    resp = session.get(url, auth=auth, allow_redirects=True)
+    if request_delay > 0:
+        time.sleep(request_delay)
+    for attempt in range(retries + 1):
+        resp = session.get(url, auth=auth, allow_redirects=True)
+        if resp.status_code not in RETRY_STATUS_CODES or attempt >= retries:
+            break
+        delay = retry_delay(resp, attempt, retry_base_delay, retry_max_delay)
+        print(
+            f"[wait] {file_name}: HTTP {resp.status_code}; "
+            f"retry {attempt + 1}/{retries} in {delay:.1f}s",
+            flush=True,
+        )
+        time.sleep(delay)
     resp.raise_for_status()
     content = resp.content
     # Large files may come back zipped; a single .json comes back raw.
@@ -165,14 +209,17 @@ def download_one(session, auth, dataset, file_name, output_dir):
         return [path]
 
 
-def download_and_inspect(auth, dataset, file_name, players, tmp_parent):
+def download_and_inspect(auth, dataset, file_name, players, tmp_parent,
+                         retries, retry_base_delay, retry_max_delay, request_delay):
     """Download into a temp dir and return inspection data for the main thread."""
     import requests
 
     tmp_dir = tempfile.mkdtemp(prefix="orbit-wars-episode-", dir=tmp_parent)
     try:
         session = requests.Session()
-        paths = download_one(session, auth, dataset, file_name, tmp_dir)
+        paths = download_one(
+            session, auth, dataset, file_name, tmp_dir,
+            retries, retry_base_delay, retry_max_delay, request_delay)
         player_count = None
         if players is not None:
             episode_path = episode_path_from_download(paths)
@@ -212,9 +259,25 @@ def main():
                         help="Directory for temporary per-file staging.")
     parser.add_argument("--scan-all", action="store_true",
                         help="Scan/download missing files before the latest installed episode id.")
+    parser.add_argument("--retries", type=int, default=6,
+                        help="Retries per file for Kaggle 429/5xx responses (default: 6).")
+    parser.add_argument("--retry-base-delay", type=float, default=5.0,
+                        help="Initial retry backoff in seconds (default: 5).")
+    parser.add_argument("--retry-max-delay", type=float, default=120.0,
+                        help="Maximum retry backoff in seconds (default: 120).")
+    parser.add_argument("--request-delay", type=float, default=0.0,
+                        help="Sleep before each file request to throttle downloads (default: 0).")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
+    if args.retries < 0:
+        parser.error("--retries must be >= 0")
+    if args.retry_base_delay < 0:
+        parser.error("--retry-base-delay must be >= 0")
+    if args.retry_max_delay < 0:
+        parser.error("--retry-max-delay must be >= 0")
+    if args.request_delay < 0:
+        parser.error("--request-delay must be >= 0")
 
     # Honor the request to have kagglehub available; download itself uses the kaggle API,
     # so a broken/incompatible kagglehub must not block the real work.
@@ -255,7 +318,9 @@ def main():
                 if episode_id is not None and episode_id <= latest_id:
                     continue
             fut = executor.submit(
-                download_and_inspect, auth, args.dataset, name, args.players, tmp_parent)
+                download_and_inspect, auth, args.dataset, name, args.players, tmp_parent,
+                args.retries, args.retry_base_delay, args.retry_max_delay,
+                args.request_delay)
             pending.add(fut)
             return True
         return False
