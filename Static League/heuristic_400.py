@@ -1,0 +1,329 @@
+import math
+from dataclasses import dataclass
+from kaggle_environments.envs.orbit_wars.orbit_wars import Planet, Fleet, CENTER, ROTATION_RADIUS_LIMIT
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+SUN_X = CENTER
+SUN_Y = CENTER
+SUN_RADIUS = 10.0
+MAX_FLEET_SPEED = 6.0
+TOTAL_TURNS = 500
+LAUNCH_CLEARANCE = 0.1
+
+# ── geometry ───────────────────────────────────────────────────────────────────
+
+def distance(ax, ay, bx, by) -> float:
+    return math.hypot(bx - ax, by - ay)
+
+
+def angle_to(from_x, from_y, to_x, to_y) -> float:
+    return math.atan2(to_y - from_y, to_x - from_x)
+
+
+def fleet_speed(num_ships: int) -> float:
+    if num_ships <= 1:
+        return 1.0
+    speed = 1.0 + (MAX_FLEET_SPEED - 1.0) * (math.log(num_ships) / math.log(1000)) ** 1.5
+    return min(speed, MAX_FLEET_SPEED)
+
+
+def travel_time(num_ships: int, dist: float) -> int:
+    return math.ceil(dist / fleet_speed(num_ships))
+
+
+def orbit_position(planet_id, planet_by_id, orbiting_planet_ids, angular_velocity, turns_ahead):
+    p = planet_by_id[planet_id]
+    if planet_id not in orbiting_planet_ids:
+        return (p.x, p.y)
+    orb_r = math.hypot(p.x - SUN_X, p.y - SUN_Y)
+    theta = math.atan2(p.y - SUN_Y, p.x - SUN_X) + angular_velocity * turns_ahead
+    return (SUN_X + orb_r * math.cos(theta), SUN_Y + orb_r * math.sin(theta))
+
+
+def crosses_sun(from_x, from_y, to_x, to_y) -> bool:
+    dx, dy = to_x - from_x, to_y - from_y
+    l2 = dx * dx + dy * dy
+    if l2 == 0.0:
+        return math.hypot(from_x - SUN_X, from_y - SUN_Y) < SUN_RADIUS
+    t = max(0.0, min(1.0, ((SUN_X - from_x) * dx + (SUN_Y - from_y) * dy) / l2))
+    return math.hypot(from_x + t * dx - SUN_X, from_y + t * dy - SUN_Y) < SUN_RADIUS
+
+
+def swept_circle_hit(fleet_start, fleet_end, target_start, target_end, target_radius) -> bool:
+    rel_x = fleet_start[0] - target_start[0]
+    rel_y = fleet_start[1] - target_start[1]
+    rel_dx = (fleet_end[0] - fleet_start[0]) - (target_end[0] - target_start[0])
+    rel_dy = (fleet_end[1] - fleet_start[1]) - (target_end[1] - target_start[1])
+    a = rel_dx * rel_dx + rel_dy * rel_dy
+    b = 2.0 * (rel_x * rel_dx + rel_y * rel_dy)
+    c = rel_x * rel_x + rel_y * rel_y - target_radius * target_radius
+    if a < 1e-12:
+        return c <= 0.0
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return False
+    root = math.sqrt(disc)
+    t_enter = (-b - root) / (2.0 * a)
+    t_exit = (-b + root) / (2.0 * a)
+    return t_exit >= 0.0 and t_enter <= 1.0
+
+
+def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
+                   orbiting_planet_ids, angular_velocity, num_ships, angle, max_turns):
+    target = planet_by_id[target_id]
+    speed = fleet_speed(num_ships)
+    dx = math.cos(angle)
+    dy = math.sin(angle)
+    fx = from_x + dx * (source_radius + LAUNCH_CLEARANCE)
+    fy = from_y + dy * (source_radius + LAUNCH_CLEARANCE)
+    for turn in range(1, max_turns + 1):
+        old_fleet = (fx, fy)
+        fx += dx * speed
+        fy += dy * speed
+        new_fleet = (fx, fy)
+        target_start = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn - 1)
+        target_end = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
+        if swept_circle_hit(old_fleet, new_fleet, target_start, target_end, target.radius):
+            return turn
+        if crosses_sun(old_fleet[0], old_fleet[1], new_fleet[0], new_fleet[1]):
+            return None
+    return None
+
+
+def aim_angle(from_x, from_y, source_radius, target_id, planet_by_id, orbiting_planet_ids, angular_velocity, num_ships):
+    target = planet_by_id[target_id]
+    speed = fleet_speed(num_ships)
+    launch_offset = source_radius + LAUNCH_CLEARANCE
+    initial_dist = max(0.0, distance(from_x, from_y, target.x, target.y) - launch_offset - target.radius)
+    t = max(1, math.ceil(initial_dist / speed))
+    for _ in range(30):
+        tx, ty = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, t)
+        angle = angle_to(from_x, from_y, tx, ty)
+        if first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
+                          orbiting_planet_ids, angular_velocity, num_ships, angle, t + 2) is not None:
+            return angle
+        t_new = max(1, math.ceil(max(0.0, distance(from_x, from_y, tx, ty) - launch_offset - target.radius) / speed))
+        if t_new == t:
+            break
+        t = t_new
+
+    max_turns = max(t + 20, travel_time(num_ships, 150.0) + 5)
+    for turn in range(1, max_turns + 1):
+        tx, ty = orbit_position(target_id, planet_by_id, orbiting_planet_ids, angular_velocity, turn)
+        angle = angle_to(from_x, from_y, tx, ty)
+        if first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
+                          orbiting_planet_ids, angular_velocity, num_ships, angle, turn + 2) is not None:
+            return angle
+
+    return None
+
+# ── state ──────────────────────────────────────────────────────────────────────
+
+class GameState:
+    def __init__(self, obs):
+        get = obs.get if isinstance(obs, dict) else lambda f, d=None: getattr(obs, f, d)
+
+        self.player             = get("player", 0)
+        self.turn               = get("step", 0)
+        self.angular_velocity   = get("angular_velocity", 0.0)
+        self.comet_planet_ids   = set(get("comet_planet_ids", []))
+
+        self.initial_planets      = [Planet(*p) for p in get("initial_planets", [])]
+        self.initial_planet_by_id = {p.id: p for p in self.initial_planets}
+
+        self.planets      = [Planet(*p) for p in get("planets", [])]
+        self.fleets       = [Fleet(*f)  for f in get("fleets",  [])]
+        self.planet_by_id = {p.id: p for p in self.planets}
+
+        self.orbiting_planet_ids = {
+            p.id for p in self.initial_planets
+            if math.hypot(p.x - SUN_X, p.y - SUN_Y) + p.radius < ROTATION_RADIUS_LIMIT
+        }
+
+        self.my_planets      = [p for p in self.planets if p.owner == self.player           and p.id not in self.comet_planet_ids]
+        self.enemy_planets   = [p for p in self.planets if p.owner not in (self.player, -1) and p.id not in self.comet_planet_ids]
+        self.neutral_planets = [p for p in self.planets if p.owner == -1                    and p.id not in self.comet_planet_ids]
+        self.comets          = [p for p in self.planets if p.id in self.comet_planet_ids]
+
+        self.my_fleets    = [f for f in self.fleets if f.owner == self.player]
+        self.enemy_fleets = [f for f in self.fleets if f.owner != self.player]
+
+        self.turns_remaining = TOTAL_TURNS - self.turn
+
+# ── analysis ───────────────────────────────────────────────────────────────────
+
+def effective_garrison(planet, travel_turns):
+    return planet.ships + planet.production * travel_turns
+
+
+def threat_level(planet, enemy_fleets, planet_by_id):
+    return inbound_enemy_ships(planet.id, enemy_fleets, planet_by_id) - planet.ships
+
+
+def planet_value(planet, turns_remaining):
+    return planet.production * turns_remaining
+
+
+def surplus_ships(planet, retention_floor):
+    return max(0, planet.ships - retention_floor)
+
+
+def inbound_friendly_ships(planet_id, my_fleets, planet_by_id):
+    target = planet_by_id.get(planet_id)
+    if target is None:
+        return 0
+    total = 0
+    for fleet in my_fleets:
+        dx, dy = math.cos(fleet.angle), math.sin(fleet.angle)
+        to_tx, to_ty = target.x - fleet.x, target.y - fleet.y
+        if to_tx * dx + to_ty * dy <= 0:
+            continue
+        if abs(to_tx * dy - to_ty * dx) < target.radius + 1.0:
+            total += fleet.ships
+    return total
+
+
+def inbound_enemy_ships(planet_id, enemy_fleets, planet_by_id):
+    target = planet_by_id.get(planet_id)
+    if target is None:
+        return 0
+    total = 0
+    for fleet in enemy_fleets:
+        dx, dy = math.cos(fleet.angle), math.sin(fleet.angle)
+        to_tx, to_ty = target.x - fleet.x, target.y - fleet.y
+        if to_tx * dx + to_ty * dy <= 0:
+            continue
+        if abs(to_tx * dy - to_ty * dx) < target.radius + 1.0:
+            total += fleet.ships
+    return total
+
+# ── strategy ───────────────────────────────────────────────────────────────────
+
+RETENTION_EARLY = 10
+RETENTION_MID   = 20
+RETENTION_LATE  = 30
+EARLY_END = 100
+MID_END   = 350
+
+
+@dataclass
+class Intent:
+    from_planet_id:   int
+    target_planet_id: int
+    num_ships:        int
+    priority:         str  # "expand" | "attack" | "reinforce"
+
+
+def game_stage(turn):
+    if turn < EARLY_END: return "early"
+    if turn < MID_END:   return "mid"
+    return "late"
+
+
+def plan_assignments(gs):
+    stage = game_stage(gs.turn)
+    if stage == "early": return _assignments_early(gs)
+    if stage == "mid":   return _assignments_mid(gs)
+    return _assignments_late(gs)
+
+
+def _assignments_early(gs):
+    committed = {p.id: 0 for p in gs.my_planets}
+    targeted, intents = set(), []
+
+    def score(n):
+        if not gs.my_planets: return 0.0
+        nearest = min(distance(src.x, src.y, n.x, n.y) for src in gs.my_planets)
+        return planet_value(n, gs.turns_remaining) / (nearest + 1)
+
+    for target in sorted(gs.neutral_planets, key=score, reverse=True):
+        if target.id in targeted: continue
+        src = min(gs.my_planets, key=lambda p: distance(p.x, p.y, target.x, target.y))
+        available = src.ships - committed[src.id] - RETENTION_EARLY
+        if available <= 0: continue
+        dist = distance(src.x, src.y, target.x, target.y)
+        needed = effective_garrison(target, travel_time(10, dist)) + 1
+        if available < needed: continue
+        intents.append(Intent(src.id, target.id, needed, "expand"))
+        committed[src.id] += needed
+        targeted.add(target.id)
+
+    return intents
+
+
+def _assignments_mid(gs):
+    committed = {p.id: 0 for p in gs.my_planets}
+    targeted, intents = set(), []
+
+    for planet in gs.my_planets:
+        tl      = threat_level(planet, gs.enemy_fleets, gs.planet_by_id)
+        already = inbound_friendly_ships(planet.id, gs.my_fleets, gs.planet_by_id)
+        net = tl - already
+        if net <= 0: continue
+        needed = int(net) + 1
+        for src in sorted([p for p in gs.my_planets if p.id != planet.id],
+                          key=lambda s: distance(s.x, s.y, planet.x, planet.y)):
+            available = src.ships - committed[src.id] - RETENTION_MID
+            send = min(available, needed)
+            if send <= 0: continue
+            intents.append(Intent(src.id, planet.id, send, "reinforce"))
+            committed[src.id] += send
+            targeted.add(planet.id)
+            break
+
+    for enemy in sorted(gs.enemy_planets, key=lambda p: planet_value(p, gs.turns_remaining), reverse=True):
+        if enemy.id in targeted: continue
+        for src in sorted(gs.my_planets, key=lambda s: distance(s.x, s.y, enemy.x, enemy.y)):
+            available = src.ships - committed[src.id] - RETENTION_MID
+            if available <= 0: continue
+            dist = distance(src.x, src.y, enemy.x, enemy.y)
+            needed = effective_garrison(enemy, travel_time(10, dist)) + 1
+            if available < needed: continue
+            intents.append(Intent(src.id, enemy.id, needed, "attack"))
+            committed[src.id] += needed
+            targeted.add(enemy.id)
+            break
+
+    return intents
+
+
+def _assignments_late(gs):
+    committed = {p.id: 0 for p in gs.my_planets}
+    intents = []
+
+    for src in gs.my_planets:
+        available = src.ships - committed[src.id] - RETENTION_LATE
+        if available <= 0: continue
+        others = [p for p in gs.my_planets if p.id != src.id]
+        if not others: continue
+        dest = min(others, key=lambda p: distance(src.x, src.y, p.x, p.y))
+        t = travel_time(available, distance(src.x, src.y, dest.x, dest.y))
+        if gs.turn + t >= 500: continue
+        intents.append(Intent(src.id, dest.id, available, "reinforce"))
+        committed[src.id] += available
+
+    return intents
+
+# ── execution ──────────────────────────────────────────────────────────────────
+
+def intents_to_moves(intents, gs):
+    moves, already_committed = [], {}
+    for intent in intents:
+        src = gs.planet_by_id.get(intent.from_planet_id)
+        if src is None: continue
+        angle = aim_angle(src.x, src.y, src.radius, intent.target_planet_id,
+                          gs.planet_by_id, gs.orbiting_planet_ids,
+                          gs.angular_velocity, intent.num_ships)
+        if angle is None: continue
+        available = max(0, src.ships - already_committed.get(intent.from_planet_id, 0))
+        send = min(intent.num_ships, available)
+        if send <= 0: continue
+        moves.append([intent.from_planet_id, angle, send])
+        already_committed[intent.from_planet_id] = already_committed.get(intent.from_planet_id, 0) + send
+    return moves
+
+# ── entry point ────────────────────────────────────────────────────────────────
+
+def agent(obs):
+    gs = GameState(obs)
+    return intents_to_moves(plan_assignments(gs), gs)
