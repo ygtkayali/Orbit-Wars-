@@ -10,3 +10,7 @@ tools/tuning_proposals
 failed_ml_rl
 rl/offline/cache/
 orbit-wars-episodes-*
+
+# Kaggle port: staged upload dir + pulled run outputs (generated, not source)
+kaggle/build/
+kaggle/out/

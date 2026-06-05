@@ -1,0 +1,130 @@
+{
+  "ckpt": "rl/offline/bc_winning_2p.pt",
+  "hidden": 128,
+  "config": {
+    "seeds": 4,
+    "trace_games": 2,
+    "trace_opp": "main_agent",
+    "seed_min": 900000000,
+    "max_launches": 8,
+    "opponents": [
+      "main_agent",
+      "new_agent"
+    ]
+  },
+  "imitation": {
+    "buckets": [
+      "capture_need",
+      "capture_need_buffer",
+      "frac_25",
+      "frac_50",
+      "frac_75",
+      "all_but_reserve"
+    ],
+    "agent": "winning",
+    "winning_only": true,
+    "test": {
+      "stop_acc": 0.8279335520050788,
+      "source_acc": 0.5480919334147359,
+      "target_acc": 0.7494242569436931,
+      "amount_acc": 0.8715281534490487,
+      "launch_exact": 0.4309031051484567,
+      "launch_total": 64699,
+      "stop_total": 94510,
+      "phase_target_acc": {
+        "expand": 0.8128628628628629,
+        "defend": 0.8773584905660378,
+        "contest": 0.8381653770858581,
+        "press": 0.8105068148736271,
+        "finish": 0.647081165255042
+      }
+    },
+    "train": {
+      "stop_acc": 0.8280683131566726,
+      "source_acc": 0.558619619205298,
+      "target_acc": 0.7498913493377484,
+      "amount_acc": 0.8622102649006622,
+      "launch_exact": 0.44680774006622515,
+      "launch_total": 193280,
+      "stop_total": 286387,
+      "phase_target_acc": {
+        "expand": 0.8038042524994641,
+        "defend": 0.7912087912087912,
+        "contest": 0.8502226132394892,
+        "press": 0.8258483592787547,
+        "finish": 0.6376512938230384
+      }
+    }
+  },
+  "coherence": {
+    "greedy": {
+      "games": 4,
+      "turns": 318,
+      "launches_per_turn": {
+        "mean": 0.0,
+        "p50": 0.0,
+        "p90": 0.0,
+        "max": 0,
+        "zero_frac": 1.0
+      },
+      "amount_hist": {},
+      "term_reasons": {
+        "stop": 318
+      },
+      "rejects": 0,
+      "mean_stop_prob": 0.8288382177457869,
+      "win_rate": 0.0
+    },
+    "sampled": {
+      "games": 4,
+      "turns": 1307,
+      "launches_per_turn": {
+        "mean": 0.5929609793420046,
+        "p50": 0.0,
+        "p90": 1.0,
+        "max": 4,
+        "zero_frac": 0.5187452180566182
+      },
+      "amount_hist": {
+        "capture_need": 588,
+        "capture_need_buffer": 10,
+        "frac_25": 19,
+        "frac_50": 29,
+        "frac_75": 32,
+        "all_but_reserve": 97
+      },
+      "term_reasons": {
+        "stop": 698,
+        "no_source_after": 461,
+        "no_source_hold": 148
+      },
+      "rejects": 74,
+      "mean_stop_prob": 0.4608863591501156,
+      "win_rate": 0.0
+    }
+  },
+  "win_rate": {
+    "main_agent": {
+      "win_rate": 0.0,
+      "ci95": [
+        0.0,
+        0.3244156195108769
+      ],
+      "wins": 0,
+      "draws": 0,
+      "losses": 8,
+      "games": 8
+    },
+    "new_agent": {
+      "win_rate": 0.0,
+      "ci95": [
+        0.0,
+        0.3244156195108769
+      ],
+      "wins": 0,
+      "draws": 0,
+      "losses": 8,
+      "games": 8
+    }
+  }
+}

@@ -12,9 +12,21 @@
 The kaggle env is the change boundary; rl/ is self-contained (feature/physics
 logic ported from main_agent, verified equivalent in tests/test_port_equivalence).
 """
+import logging
 from dataclasses import dataclass
 
-from kaggle_environments import make
+# kaggle_environments eagerly imports every bundled env at package import, logging
+# a block of OpenSpiel "Successfully loaded ..." INFO lines. The open_spiel module
+# sets its own logger to INFO during that import, so bumping an ancestor level
+# beforehand doesn't hold -- `logging.disable` (a global floor that overrides
+# per-logger levels) does. Scope it to just the import, then restore so nothing
+# else is muted. Covers every entrypoint + the spawn-pool workers (each re-imports).
+_prev_disable = logging.root.manager.disable
+logging.disable(logging.INFO)
+try:
+    from kaggle_environments import make
+finally:
+    logging.disable(_prev_disable)
 
 from .state import GameState
 from .tactical import TacticalView

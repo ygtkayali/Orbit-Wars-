@@ -12,6 +12,7 @@ NOT a loss -- it bootstraps `V(s_N)` (see gae.py).
 """
 import multiprocessing as mp
 import random
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
@@ -170,10 +171,12 @@ def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
     """Collect learner-seat trajectories vs a per-game-sampled opponent from `pool`.
 
     Neural opponents (mirror/anchor) play the opponent seat via seat_models (the
-    env compiles their launches). Scripted opponents (main_agent) drive the seat
-    via the env's native `opponents=` raw-agent path; a FRESH adapter is sampled
-    per game so its pending never leaks across episodes. Only the learner seat is
-    recorded/GAE'd. Returns (samples, diag) with per-opponent-kind win-rates.
+    env compiles their launches). Scripted opponents (static_<t> heuristics, or
+    legacy main_agent) drive the seat via the env's native `opponents=` raw-agent
+    path; a FRESH adapter is sampled per game so module-global state never leaks
+    across episodes. Only the learner seat is recorded/GAE'd. Returns (samples,
+    diag) with per-opponent-*bucket* win-rates (mirror/anchor/static_<t>) -- the
+    per-tier static win-rate is what `StaticCurriculum` gates promotion on.
     `shaped`/`potential` select the PBRS shaped reward path (see `_run_episode`).
     """
     if shaped and potential is None:
@@ -190,24 +193,22 @@ def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
     pool_rng = random.Random(seed + 1)
     np_rng = np.random.default_rng(seed)
     samples = []
-    played = {"mirror": 0, "anchor": 0, "scripted": 0}        # games played per kind
-    wins = {"mirror": [], "anchor": [], "scripted": []}        # only terminated games
+    played = defaultdict(int)                                  # games played per bucket
+    wins = defaultdict(list)                                   # outcomes, terminated only
 
     for g in range(n_games):
         s = seed_rng.randrange(config.TRAIN_SEED_MAX)
-        kind, handle = pool.sample(learner, pool_rng)
-        if kind == "scripted":
+        mechanism, handle, bucket = pool.sample(learner, pool_rng)
+        if mechanism == "scripted":
             env_scripted.opponents = {opp_seat: handle}          # fresh per game
             seat_models = {learner_seat: learner}
             eps, diag = _run_episode(env_scripted, seat_models, {learner_seat},
                                      learner, np_rng, device, max_launches, s,
                                      shaped=shaped)
-            bucket = "scripted"
         else:                                                    # neural: mirror/anchor
             seat_models = {learner_seat: learner, opp_seat: handle}
             eps, diag = _run_episode(env_neural, seat_models, {learner_seat}, learner,
                                      np_rng, device, max_launches, s, shaped=shaped)
-            bucket = "mirror" if handle is learner else "anchor"
         samples.extend(eps)
         played[bucket] += 1
         tr = diag["term_rewards"].get(learner_seat)              # None if truncated
@@ -216,7 +217,7 @@ def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
 
     win_rate = {k: (float(np.mean(v)) if v else float("nan")) for k, v in wins.items()}
     return samples, {"games": n_games, "samples": len(samples),
-                     "played_by_kind": played, "win_rate": win_rate,
+                     "played_by_kind": dict(played), "win_rate": win_rate,
                      "terminated_by_kind": {k: len(v) for k, v in wins.items()}}
 
 
@@ -249,7 +250,7 @@ def _league_worker(args):
     via the existing `collect_league` (shaped, with the worker's frozen Phi_win)."""
     from .model import ActorCritic
     from .opponents import OpponentPool, frozen_anchor
-    (learner_sd, anchor_sds, hidden, weights, scripted_names, n_games, horizon,
+    (learner_sd, anchor_sds, hidden, weights, n_games, horizon,
      max_launches, learner_seat, shaped, wseed) = args
 
     learner = ActorCritic(hidden=hidden)
@@ -260,7 +261,7 @@ def _league_worker(args):
         a = ActorCritic(hidden=hidden)
         a.load_state_dict(sd)
         anchors.append(frozen_anchor(a))           # freeze + eval (deep copy)
-    pool = OpponentPool(weights=weights, scripted_names=scripted_names, anchors=anchors)
+    pool = OpponentPool(weights=weights, anchors=anchors)
     return collect_league(learner, pool, n_games, horizon, seed=wseed, device="cpu",
                           max_launches=max_launches, learner_seat=learner_seat,
                           potential=_WORKER_POTENTIAL, shaped=shaped)
@@ -289,12 +290,15 @@ def shutdown_league_pool():
 
 
 def _merge_league_diags(diags, n_games):
-    """Merge per-worker collect_league diags. Win-rate is re-weighted by each
-    kind's terminated-game count (means can't be averaged directly)."""
-    kinds = ("mirror", "anchor", "scripted")
+    """Merge per-worker collect_league diags. Buckets are dynamic (mirror / anchor /
+    static_<t>), so the kind set is the union across workers. Win-rate is re-weighted
+    by each bucket's terminated-game count (means can't be averaged directly)."""
+    kinds = set()
+    for d in diags:
+        kinds |= set(d["played_by_kind"]) | set(d["terminated_by_kind"])
     played = {k: 0 for k in kinds}
     term = {k: 0 for k in kinds}
-    wins = {k: 0.0 for k in kinds}            # reconstructed win SUM per kind
+    wins = {k: 0.0 for k in kinds}            # reconstructed win SUM per bucket
     samples_total = 0
     for d in diags:
         samples_total += d["samples"]
@@ -329,7 +333,7 @@ def collect_league_parallel(learner, pool, n_games, horizon, seed, device="cpu",
     base, extra = divmod(n_games, workers)
     chunks = [base + (1 if i < extra else 0) for i in range(workers)]
     args = [(learner_sd, anchor_sds, learner.hidden, dict(pool.weights),
-             tuple(pool.scripted_names), c, horizon, max_launches, learner_seat,
+             c, horizon, max_launches, learner_seat,
              shaped, seed + 1 + i * 100003)
             for i, c in enumerate(chunks) if c]
 

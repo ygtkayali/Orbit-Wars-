@@ -12,6 +12,7 @@ gate (mid-game AUC > ~0.6, beats Phi0) is not meaningfully testable yet -- this
 validates the pipeline end-to-end; real numbers come after dataset scale-up.
 """
 import os
+import warnings
 
 import numpy as np
 
@@ -85,7 +86,14 @@ class WinModel:
         self.columns = list(columns)
 
     def _raw(self, X):
-        return self.model.predict_proba(np.asarray(X))[:, 1]
+        # Inference predicts on a bare ndarray (fast path; the rollout hot loop
+        # can't afford a per-call DataFrame), but the LGBM was fitted with named
+        # columns -> sklearn emits a cosmetic "valid feature names" UserWarning.
+        # Suppress it here, at the single shared predict site, so it's quiet under
+        # every entrypoint and in the spawn-pool workers (not just model.main()).
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="X does not have valid feature names")
+            return self.model.predict_proba(np.asarray(X))[:, 1]
 
     def _calibrate(self, raw):
         return self.iso.predict(raw) if self.iso is not None else raw
