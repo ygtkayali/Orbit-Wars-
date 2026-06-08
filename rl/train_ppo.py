@@ -122,8 +122,23 @@ def ppo_update(model, samples, optimizer, device="cpu", epochs=4, minibatch=128,
 def _value_ev_after(model, samples, device):
     """Explained variance of the (updated) critic vs the GAE targets."""
     model.eval()
-    v = np.array([float(model.value(_batch1(s.step.tensors, device)).item())
-                  for s in samples])
+    values = []
+    for start in range(0, len(samples), 512):
+        rows = samples[start:start + 512]
+        batch = {
+            "planets": torch.as_tensor(
+                np.stack([s.step.tensors.planets for s in rows]), device=device),
+            "planet_mask": torch.as_tensor(
+                np.stack([s.step.tensors.planet_mask for s in rows]), device=device),
+            "fleets": torch.as_tensor(
+                np.stack([s.step.tensors.fleets for s in rows]), device=device),
+            "fleet_mask": torch.as_tensor(
+                np.stack([s.step.tensors.fleet_mask for s in rows]), device=device),
+            "glob": torch.as_tensor(
+                np.stack([s.step.tensors.glob for s in rows]), device=device),
+        }
+        values.append(model.value(batch).detach().cpu().numpy())
+    v = np.concatenate(values) if values else np.asarray([], dtype=np.float64)
     vt = np.array([s.value_target for s in samples])
     return float(1.0 - np.var(vt - v) / np.var(vt)) if np.var(vt) > 0 else float("nan")
 

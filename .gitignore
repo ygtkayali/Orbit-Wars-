@@ -14,3 +14,5 @@ orbit-wars-episodes-*
 # Kaggle port: staged upload dir + pulled run outputs (generated, not source)
 kaggle/build/
 kaggle/out/
+kaggle/bc_build/
+kaggle/bc/out/

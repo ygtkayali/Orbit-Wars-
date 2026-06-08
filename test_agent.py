@@ -789,7 +789,12 @@ def suite_compare_four_player(agent_paths, seeds, debug, workers=None, turns=Non
 # ── entry point ───────────────────────────────────────────────────────────────
 
 def main():
+    global NEW_AGENT
     parser = argparse.ArgumentParser(description="Orbit Wars comparison test harness")
+    parser.add_argument(
+        "--agent", default=NEW_AGENT,
+        help=f"Agent-under-test file (default: {NEW_AGENT})",
+    )
     parser.add_argument(
         "--n", type=int, default=DEFAULT_N,
         help=f"Number of seeds; seeds are range(n) (default: {DEFAULT_N})",
@@ -833,6 +838,7 @@ def main():
     )
     args = parser.parse_args()
 
+    NEW_AGENT = args.agent
     seeds = list(range(args.n))
 
     if args.players == 4:

@@ -9,16 +9,15 @@ the analysis layer.
 from dataclasses import dataclass
 
 from .analysis import (
-    _required_garrison,
-    anticipated_threat_gap,
+    _gather_threat_waves,
+    _inbound_fleet_waves,
+    anticipated_threat_gap_from_waves,
     combat_readiness_target,
     compute_danger_zone_strength,
     compute_exposure_pressure,
-    inbound_enemy_pressure,
-    inbound_enemy_ships,
-    inbound_friendly_ships,
     inbound_owner_waves,
-    threat_info,
+    required_garrison_from_waves,
+    threat_info_from_waves,
 )
 from .constants import (BR_ENEMY_BATTLE_MAX_ETA, BR_ENEMY_BATTLE_WEAK_SHIPS, DANGER_ZONE_RADIUS,
                         EXPOSURE_HORIZON, FUTURE_THREAT_HORIZON, READINESS_ETA, READINESS_FRACTION)
@@ -56,35 +55,30 @@ class TacticalView:
     @classmethod
     def from_gamestate(cls, gs):
         pids = [p.id for p in gs.planets]
-        inbound_friendly = {
-            pid: inbound_friendly_ships(pid, gs.my_fleets, gs.planet_by_id,
-                                        gs.orbiting_planet_ids, gs.angular_velocity)
-            for pid in pids
-        }
-        inbound_enemy = {
-            pid: inbound_enemy_ships(pid, gs.enemy_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
-            for pid in pids
-        }
+        pbi, opi, av = gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity
+
+        # Each wave list is a pure function of (planet, fleet group) within the
+        # turn, but the inbound_* / threat / required / future_gap features used
+        # to re-gather them several times per planet. Gather once, derive all.
+        iw_my = {pid: _inbound_fleet_waves(pid, gs.my_fleets, pbi, opi, av) for pid in pids}
+        iw_en = {pid: _inbound_fleet_waves(pid, gs.enemy_fleets, pbi, opi, av) for pid in pids}
+        tw_en = {p.id: _gather_threat_waves(p, gs.enemy_fleets, pbi, opi, av)
+                 for p in gs.my_planets}
+
+        inbound_friendly = {pid: sum(s for _, _, s in iw_my[pid]) for pid in pids}
+        inbound_enemy = {pid: sum(s for _, _, s in iw_en[pid]) for pid in pids}
         inbound_enemy_pressure_map = {
-            pid: inbound_enemy_pressure(pid, gs.enemy_fleets, gs.planet_by_id,
-                                        gs.orbiting_planet_ids, gs.angular_velocity)
-            for pid in pids
+            pid: sum(s / e for _, e, s in iw_en[pid] if e > 0) for pid in pids
         }
-        threat = {
-            p.id: threat_info(p, gs.enemy_fleets, gs.planet_by_id,
-                              gs.orbiting_planet_ids, gs.angular_velocity)
-            for p in gs.my_planets
-        }
+        threat = {p.id: threat_info_from_waves(p, tw_en[p.id]) for p in gs.my_planets}
         required_garrison = {
-            p.id: _required_garrison(p, gs.enemy_fleets, gs.planet_by_id,
-                                     gs.orbiting_planet_ids, gs.angular_velocity)
-            for p in gs.my_planets
+            p.id: required_garrison_from_waves(p, tw_en[p.id]) for p in gs.my_planets
         }
         future_gap = {
-            p.id: anticipated_threat_gap(
-                p, gs.enemy_fleets, gs.my_fleets, gs.planet_by_id,
-                gs.orbiting_planet_ids, gs.angular_velocity, FUTURE_THREAT_HORIZON,
+            p.id: anticipated_threat_gap_from_waves(
+                p, tw_en[p.id],
+                sorted((e, s) for _, e, s in iw_my[p.id]),
+                FUTURE_THREAT_HORIZON,
             )
             for p in gs.my_planets
         }

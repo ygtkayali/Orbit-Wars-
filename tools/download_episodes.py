@@ -10,9 +10,11 @@ Installs `kagglehub` on demand if it isn't available.
 Usage:
     python tools/download_episodes.py -n 50
     python tools/download_episodes.py -n 50 --players 2 --workers 8
+    python tools/download_episodes.py -n 50 --player-name typeIIIfairy --exclude-player-name "Isaiah @ Tufa Labs"
     python tools/download_episodes.py -n 100 --dataset kaggle/orbit-wars-episodes-2026-06-02
 """
 import argparse
+import collections
 import concurrent.futures
 import email.utils
 import importlib
@@ -28,8 +30,10 @@ import time
 import zipfile
 from datetime import datetime, timezone
 
-DEFAULT_DATASET = "kaggle/orbit-wars-episodes-2026-06-02"
+DEFAULT_DATASET = "kaggle/orbit-wars-episodes-2026-06-04"
 DEFAULT_OUTPUT = "orbit-wars-episodes-2026-06-02"
+DEFAULT_PLAYER_NAME = "typeIIIfairy"
+DEFAULT_EXCLUDED_PLAYER_NAME = "Isaiah @ Tufa Labs"
 KAGGLE_JSON = os.path.expanduser("~/.kaggle/kaggle.json")
 DOWNLOAD_URL = "https://www.kaggle.com/api/v1/datasets/download/{dataset}/{file_name}"
 VALID_PLAYER_COUNTS = (2, 4)
@@ -117,6 +121,31 @@ def episode_file_player_count(path):
     """Return the number of agents in an episode replay file."""
     with open(path) as fh:
         return episode_player_count(json.load(fh))
+
+
+def episode_team_names(episode):
+    """Return exact team names from info.TeamNames."""
+    names = episode.get("info", {}).get("TeamNames")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ValueError("could not read info.TeamNames")
+    return names
+
+
+def inspect_episode_file(path, players, selected_names, excluded_names):
+    """Return filter inspection data for one replay file."""
+    with open(path) as fh:
+        episode = json.load(fh)
+
+    player_count = episode_player_count(episode) if players is not None else None
+    team_names = episode_team_names(episode) if selected_names or excluded_names else None
+
+    if players is not None and player_count != players:
+        return False, "player_count", player_count, team_names
+    if selected_names and not any(name in team_names for name in selected_names):
+        return False, "selected_player", player_count, team_names
+    if excluded_names and any(name in team_names for name in excluded_names):
+        return False, "excluded_player", player_count, team_names
+    return True, None, player_count, team_names
 
 
 def remove_paths(paths):
@@ -209,7 +238,8 @@ def download_one(session, auth, dataset, file_name, output_dir,
         return [path]
 
 
-def download_and_inspect(auth, dataset, file_name, players, tmp_parent,
+def download_and_inspect(auth, dataset, file_name, players,
+                         selected_names, excluded_names, tmp_parent,
                          retries, retry_base_delay, retry_max_delay, request_delay):
     """Download into a temp dir and return inspection data for the main thread."""
     import requests
@@ -220,15 +250,20 @@ def download_and_inspect(auth, dataset, file_name, players, tmp_parent,
         paths = download_one(
             session, auth, dataset, file_name, tmp_dir,
             retries, retry_base_delay, retry_max_delay, request_delay)
-        player_count = None
-        if players is not None:
+        player_count, team_names = None, None
+        matches, filter_reason = True, None
+        if players is not None or selected_names or excluded_names:
             episode_path = episode_path_from_download(paths)
-            player_count = episode_file_player_count(episode_path)
+            matches, filter_reason, player_count, team_names = inspect_episode_file(
+                episode_path, players, selected_names, excluded_names)
         return {
             "name": file_name,
             "tmp_dir": tmp_dir,
             "paths": paths,
             "player_count": player_count,
+            "team_names": team_names,
+            "matches": matches,
+            "filter_reason": filter_reason,
             "error": None,
         }
     except Exception as exc:  # noqa: BLE001
@@ -238,6 +273,9 @@ def download_and_inspect(auth, dataset, file_name, players, tmp_parent,
             "tmp_dir": None,
             "paths": [],
             "player_count": None,
+            "team_names": None,
+            "matches": False,
+            "filter_reason": "error",
             "error": repr(exc),
         }
 
@@ -253,6 +291,18 @@ def main():
                         help=f"Output folder (default: {DEFAULT_OUTPUT}).")
     parser.add_argument("--players", type=int, choices=VALID_PLAYER_COUNTS,
                         help="Only keep downloaded episodes with this player count.")
+    parser.add_argument("--player-name", action="append", dest="player_names",
+                        metavar="NAME",
+                        help=f"Only keep episodes where info.TeamNames contains NAME. "
+                             f"May be repeated. Default: {DEFAULT_PLAYER_NAME!r}.")
+    parser.add_argument("--no-player-name-filter", action="store_true",
+                        help="Disable the default selected-player name filter.")
+    parser.add_argument("--exclude-player-name", action="append", dest="exclude_player_names",
+                        metavar="NAME",
+                        help=f"Reject episodes where any info.TeamNames entry matches NAME. "
+                             f"May be repeated. Default: {DEFAULT_EXCLUDED_PLAYER_NAME!r}.")
+    parser.add_argument("--no-exclude-player-name-filter", action="store_true",
+                        help="Disable the default excluded-player name filter.")
     parser.add_argument("--workers", type=int, default=1,
                         help="Concurrent per-file downloads (default: 1).")
     parser.add_argument("--tmp-dir",
@@ -278,6 +328,12 @@ def main():
         parser.error("--retry-max-delay must be >= 0")
     if args.request_delay < 0:
         parser.error("--request-delay must be >= 0")
+    selected_names = [] if args.no_player_name_filter else (
+        args.player_names if args.player_names is not None else [DEFAULT_PLAYER_NAME])
+    excluded_names = [] if args.no_exclude_player_name_filter else (
+        args.exclude_player_names
+        if args.exclude_player_names is not None
+        else [DEFAULT_EXCLUDED_PLAYER_NAME])
 
     # Honor the request to have kagglehub available; download itself uses the kaggle API,
     # so a broken/incompatible kagglehub must not block the real work.
@@ -300,10 +356,14 @@ def main():
     print(f"[info] {episode_count} episode(s) already in {output_dir}")
     if latest_id is not None and not args.scan_all:
         print(f"[info] continuing after latest installed episode id {latest_id}")
+    if selected_names:
+        print(f"[info] keeping episodes with any TeamNames in {selected_names}")
+    if excluded_names:
+        print(f"[info] rejecting episodes with any TeamNames in {excluded_names}")
 
     downloaded = 0
     scanned = 0
-    filtered_downloaded = 0
+    filtered_downloaded = collections.Counter()
     pending = set()
     names = iter_dataset_files(api, args.dataset)
 
@@ -318,7 +378,8 @@ def main():
                 if episode_id is not None and episode_id <= latest_id:
                     continue
             fut = executor.submit(
-                download_and_inspect, auth, args.dataset, name, args.players, tmp_parent,
+                download_and_inspect, auth, args.dataset, name, args.players,
+                selected_names, excluded_names, tmp_parent,
                 args.retries, args.retry_base_delay, args.retry_max_delay,
                 args.request_delay)
             pending.add(fut)
@@ -339,8 +400,8 @@ def main():
                     if result["error"] is not None:
                         raise RuntimeError(
                             f"failed to download {result['name']}: {result['error']}")
-                    if args.players is not None and result["player_count"] != args.players:
-                        filtered_downloaded += 1
+                    if not result["matches"]:
+                        filtered_downloaded[result["filter_reason"] or "unknown"] += 1
                         continue
                     if downloaded >= args.num:
                         continue
@@ -361,7 +422,14 @@ def main():
     print(f"\n[done] downloaded {downloaded} new file(s) "
           f"(scanned {scanned} dataset entries); folder now holds {final_episode_count}.")
     if args.players is not None:
-        print(f"[info] filtered {filtered_downloaded} newly inspected non-{args.players}p file(s).")
+        print(f"[info] filtered {filtered_downloaded['player_count']} newly inspected "
+              f"non-{args.players}p file(s).")
+    if selected_names:
+        print(f"[info] filtered {filtered_downloaded['selected_player']} newly inspected "
+              "file(s) without a selected TeamNames match.")
+    if excluded_names:
+        print(f"[info] filtered {filtered_downloaded['excluded_player']} newly inspected "
+              "file(s) with an excluded TeamNames match.")
     if downloaded < args.num:
         print(f"[note] requested {args.num} but only {downloaded} new episode(s) "
               f"were available (rest already present).")

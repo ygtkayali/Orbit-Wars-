@@ -23,6 +23,21 @@ else
   kaggle datasets create -p "$ROOT/kaggle/build" --dir-mode tar   # private by default
 fi
 
+echo "[push] waiting for code dataset to become ready"
+for i in {1..60}; do
+  status="$(kaggle datasets status "$DS" 2>/dev/null || true)"
+  if [[ "$status" == "ready" ]]; then
+    echo "[push] dataset ready"
+    break
+  fi
+  if [[ "$i" == "60" ]]; then
+    echo "[push] dataset not ready after waiting; last status: ${status:-<empty>}" >&2
+    exit 1
+  fi
+  echo "[push] dataset status: ${status:-<empty>} (waiting)"
+  sleep 5
+done
+
 echo "[push] pushing runner kernel (this starts a run)"
 kaggle kernels push -p "$ROOT/kaggle/runner"
 

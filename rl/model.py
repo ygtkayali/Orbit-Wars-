@@ -110,12 +110,29 @@ class ActorCritic(BCPolicy):
     """BC actor (inherited) + a separate `Critic`. Actor weights are untouched
     by the value warm-start; only `self.critic` trains at gate #2."""
 
-    def __init__(self, hidden=128, dropout=0.1):
-        super().__init__(hidden=hidden)
+    def __init__(self, hidden=128, dropout=0.1, source_edges=False,
+                 planet_attn=False, planet_attn_heads=4, target_inbound=False):
+        super().__init__(hidden=hidden, source_edges=source_edges,
+                         planet_attn=planet_attn,
+                         planet_attn_heads=planet_attn_heads,
+                         target_inbound=target_inbound)
         self.critic = Critic(hidden=hidden, dropout=dropout)
 
     def value(self, batch):
         return self.critic.value(batch)
+
+
+def _actor_flags(ckpt):
+    """Actor architecture flags read from a checkpoint, with byte-identical
+    defaults so pre-flag checkpoints reconstruct the original (default-off) head.
+    Shared by every ActorCritic loader so the actor shape can't drift between them."""
+    return {
+        "hidden": ckpt.get("hidden", 128),
+        "source_edges": ckpt.get("source_edges", False),
+        "planet_attn": ckpt.get("planet_attn", False),
+        "planet_attn_heads": ckpt.get("planet_attn_heads", 4),
+        "target_inbound": ckpt.get("target_inbound", False),
+    }
 
 
 def load_actor_critic(bc_path, device="cpu"):
@@ -126,7 +143,7 @@ def load_actor_critic(bc_path, device="cpu"):
     transfer cleanly and the warm-start would be invalid.
     """
     ckpt = torch.load(bc_path, map_location=device)
-    model = ActorCritic(hidden=ckpt.get("hidden", 128)).to(device)
+    model = ActorCritic(**_actor_flags(ckpt)).to(device)
     result = model.load_state_dict(ckpt["model_state"], strict=False)
     missing = [k for k in result.missing_keys if not k.startswith("critic.")]
     if missing:
@@ -600,6 +617,10 @@ def main():
     torch.save({
         "model_state": model.state_dict(),
         "hidden": model.hidden,
+        "source_edges": model.source_edges,
+        "planet_attn": model.planet_attn,
+        "planet_attn_heads": model.planet_attn_heads,
+        "target_inbound": model.target_inbound,
         "contract_version": config.CONTRACT_VERSION,
         "bc_path": args.bc,
         "pwin_path": pwin_used,

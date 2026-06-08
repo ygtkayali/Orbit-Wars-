@@ -24,6 +24,22 @@ _CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
 _PHASES = phase.PHASES + ("all",)
 
 
+def _resolve_folders(folders):
+    import glob
+
+    if isinstance(folders, (str, os.PathLike)):
+        folders = [folders]
+    out = []
+    for item in folders:
+        matches = glob.glob(os.fspath(item))
+        out.extend(matches or [os.fspath(item)])
+    resolved = sorted(dict.fromkeys(out))
+    missing = [path for path in resolved if not os.path.isdir(path)]
+    if missing:
+        raise FileNotFoundError(f"episode folder(s) not found: {', '.join(missing)}")
+    return resolved
+
+
 def _featurize_pwin_episode(path):
     """Per-episode Phi_win featurizer (module-level so the process pool can
     pickle it). One row per non-draw (step, seat) state; holds included."""
@@ -45,7 +61,7 @@ def _featurize_pwin_episode(path):
     return pd.DataFrame(rows)
 
 
-def build_dataset(folder, use_cache=True, max_workers=4):
+def build_dataset(folders, use_cache=True, max_workers=4):
     """Return a pandas DataFrame: feature columns + meta (y, group, phase, turn).
 
     Rows are every non-draw (step, seat) state (holds included -- Phi must value
@@ -53,11 +69,20 @@ def build_dataset(folder, use_cache=True, max_workers=4):
     file content); only new/changed replays are (re)featurized. This path is
     RNG-free, so the concatenated result is identical regardless of caching or
     parallelism."""
-    return featbuild.build_dataset(
-        folder, signature=aggregate.FEATURE_VERSION,
-        featurize_path=_featurize_pwin_episode, subdir="pwin",
-        max_workers=max_workers, use_cache=use_cache,
-    )
+    import pandas as pd
+
+    frames = []
+    for folder in _resolve_folders(folders):
+        df = featbuild.build_dataset(
+            folder, signature=aggregate.FEATURE_VERSION,
+            featurize_path=_featurize_pwin_episode, subdir="pwin",
+            max_workers=max_workers, use_cache=use_cache,
+        )
+        if len(df):
+            frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
 
 
 def _feature_cols(df):
@@ -132,14 +157,14 @@ def _safe_logloss(y, p, sample_weight=None):
     return log_loss(y, p, labels=[0, 1], sample_weight=sample_weight)
 
 
-def fit(folder, test_frac=0.25, calib_frac=0.25, seed=0, save_path=None,
+def fit(folders, test_frac=0.25, calib_frac=0.25, seed=0, save_path=None,
         verbose=True):
     """Build data, train Phi_win, report by-phase metrics vs Phi0. Returns
     (WinModel, metrics_dict)."""
     import lightgbm as lgb
     from sklearn.isotonic import IsotonicRegression
 
-    df = build_dataset(folder)
+    df = build_dataset(folders)
     cols = _feature_cols(df)
 
     train_idx, test_idx = _group_split(df, test_frac, seed)
@@ -232,8 +257,8 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser(description="Fit Phi_win calibrated P(win|s)")
-    ap.add_argument("folder")
+    ap.add_argument("folders", nargs="+", help="episode replay folder(s) or globs")
     ap.add_argument("--test-frac", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    fit(args.folder, test_frac=args.test_frac, seed=args.seed)
+    fit(args.folders, test_frac=args.test_frac, seed=args.seed)

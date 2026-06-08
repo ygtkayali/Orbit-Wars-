@@ -37,13 +37,15 @@ class Sample:
 
 @torch.no_grad()
 def _run_episode(env, seat_models, collect_seats, value_model, np_rng, device,
-                 max_launches, seed, greedy_seats=(), shaped=False):
+                 max_launches, seed, greedy_seats=(), shaped=False, stop_bias=0.0):
     """Play one game; collect+GAE only the `collect_seats` trajectories.
 
     seat_models : dict seat->model driving that seat's decode.
     collect_seats : seats whose trajectories are recorded and GAE'd.
     value_model : critic used for the truncation bootstrap V(s_N) (the learner).
     greedy_seats : seats decoded greedily (e.g. a frozen opponent); others sample.
+    stop_bias : STOP-head exploration shift, applied ONLY to the collected (learner)
+        seats' sampling (not opponents, whose play should be unperturbed).
     shaped : reward source. False => *unshaped* terminal-only env reward (matches a
         V_env critic). True => the env's PBRS *shaped* stream r=r_env+(g.Phi'-Phi),
         which pairs with a shaped-value critic (V_shaped=V_env-Phi); the env MUST
@@ -59,7 +61,8 @@ def _run_episode(env, seat_models, collect_seats, value_model, np_rng, device,
             greedy = p in greedy_seats
             if p in collect_seats:
                 toks, ts = npol.act(po, seat_models[p], device=device, greedy=greedy,
-                                    rng=np_rng, max_launches=max_launches, collect=True)
+                                    rng=np_rng, max_launches=max_launches, collect=True,
+                                    stop_bias=stop_bias)
                 traj[p].append(ts)
             else:
                 toks = npol.act(po, seat_models[p], device=device, greedy=greedy,
@@ -167,7 +170,7 @@ def collect_vs_opponent(learner, frozen, n_games, horizon, seed, device="cpu",
 
 def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
                    max_launches=config.K_MAX_LAUNCHES, learner_seat=0,
-                   potential=None, shaped=False):
+                   potential=None, shaped=False, stop_bias=0.0):
     """Collect learner-seat trajectories vs a per-game-sampled opponent from `pool`.
 
     Neural opponents (mirror/anchor) play the opponent seat via seat_models (the
@@ -204,11 +207,12 @@ def collect_league(learner, pool, n_games, horizon, seed, device="cpu",
             seat_models = {learner_seat: learner}
             eps, diag = _run_episode(env_scripted, seat_models, {learner_seat},
                                      learner, np_rng, device, max_launches, s,
-                                     shaped=shaped)
+                                     shaped=shaped, stop_bias=stop_bias)
         else:                                                    # neural: mirror/anchor
             seat_models = {learner_seat: learner, opp_seat: handle}
             eps, diag = _run_episode(env_neural, seat_models, {learner_seat}, learner,
-                                     np_rng, device, max_launches, s, shaped=shaped)
+                                     np_rng, device, max_launches, s, shaped=shaped,
+                                     stop_bias=stop_bias)
         samples.extend(eps)
         played[bucket] += 1
         tr = diag["term_rewards"].get(learner_seat)              # None if truncated
@@ -236,13 +240,28 @@ _LEAGUE_EXEC = None               # cached executor (module-global singleton)
 _LEAGUE_EXEC_KEY = None           # (workers, pwin_path) the cached executor was built for
 
 
+def _actor_kwargs_from_state_dict(base_kwargs, state_dict):
+    """Defensively align worker ActorCritic flags with the serialized weights."""
+    kwargs = dict(base_kwargs)
+    if any(k.startswith("target_inbound_proj.") for k in state_dict):
+        kwargs["target_inbound"] = True
+    if any(k.startswith("source_edge.") for k in state_dict):
+        kwargs["source_edges"] = True
+    if any(k.startswith("planet_attn_block.") for k in state_dict):
+        kwargs["planet_attn"] = True
+    return kwargs
+
+
 def _league_init(pwin_path):
     """Worker initializer: single-thread torch (no oversubscription) and load the
     frozen Phi_win ONCE per worker (reused across every iteration's tasks)."""
     global _WORKER_POTENTIAL
     torch.set_num_threads(1)
+    from . import geometry
     from .model import load_potential
     _WORKER_POTENTIAL, _ = load_potential(pwin_path) if pwin_path else load_potential()
+    print(f"[league-worker] geomkernel={'on' if geometry.KERNEL is not None else 'off'} "
+          f"source={geometry.__file__}", flush=True)
 
 
 def _league_worker(args):
@@ -250,21 +269,23 @@ def _league_worker(args):
     via the existing `collect_league` (shaped, with the worker's frozen Phi_win)."""
     from .model import ActorCritic
     from .opponents import OpponentPool, frozen_anchor
-    (learner_sd, anchor_sds, hidden, weights, n_games, horizon,
-     max_launches, learner_seat, shaped, wseed) = args
+    (learner_sd, anchor_sds, actor_kwargs, weights, n_games, horizon,
+     max_launches, learner_seat, shaped, stop_bias, wseed) = args
 
-    learner = ActorCritic(hidden=hidden)
+    learner_kwargs = _actor_kwargs_from_state_dict(actor_kwargs, learner_sd)
+    learner = ActorCritic(**learner_kwargs)
     learner.load_state_dict(learner_sd)
     learner.eval()
     anchors = []
     for sd in anchor_sds:
-        a = ActorCritic(hidden=hidden)
+        anchor_kwargs = _actor_kwargs_from_state_dict(actor_kwargs, sd)
+        a = ActorCritic(**anchor_kwargs)
         a.load_state_dict(sd)
         anchors.append(frozen_anchor(a))           # freeze + eval (deep copy)
     pool = OpponentPool(weights=weights, anchors=anchors)
     return collect_league(learner, pool, n_games, horizon, seed=wseed, device="cpu",
                           max_launches=max_launches, learner_seat=learner_seat,
-                          potential=_WORKER_POTENTIAL, shaped=shaped)
+                          potential=_WORKER_POTENTIAL, shaped=shaped, stop_bias=stop_bias)
 
 
 def _get_league_exec(workers, pwin_path):
@@ -316,7 +337,7 @@ def _merge_league_diags(diags, n_games):
 
 def collect_league_parallel(learner, pool, n_games, horizon, seed, device="cpu",
                             max_launches=config.K_MAX_LAUNCHES, learner_seat=0,
-                            pwin_path=None, shaped=True, workers=2):
+                            pwin_path=None, shaped=True, workers=2, stop_bias=0.0):
     """Parallel `collect_league` across a persistent spawn pool.
 
     The learner + current anchors are serialized (CPU state_dicts) and sent to the
@@ -329,12 +350,20 @@ def collect_league_parallel(learner, pool, n_games, horizon, seed, device="cpu",
     learner_sd = {k: v.detach().cpu() for k, v in learner.state_dict().items()}
     anchor_sds = [{k: v.detach().cpu() for k, v in a.state_dict().items()}
                   for a in pool.anchors]
+    actor_kwargs = {
+        "hidden": learner.hidden,
+        "source_edges": learner.source_edges,
+        "planet_attn": learner.planet_attn,
+        "planet_attn_heads": learner.planet_attn_heads,
+        "target_inbound": learner.target_inbound,
+    }
+    actor_kwargs = _actor_kwargs_from_state_dict(actor_kwargs, learner_sd)
     # split n_games as evenly as possible across workers
     base, extra = divmod(n_games, workers)
     chunks = [base + (1 if i < extra else 0) for i in range(workers)]
-    args = [(learner_sd, anchor_sds, learner.hidden, dict(pool.weights),
+    args = [(learner_sd, anchor_sds, actor_kwargs, dict(pool.weights),
              c, horizon, max_launches, learner_seat,
-             shaped, seed + 1 + i * 100003)
+             shaped, stop_bias, seed + 1 + i * 100003)
             for i, c in enumerate(chunks) if c]
 
     exec_ = _get_league_exec(workers, pwin_path)
@@ -352,20 +381,27 @@ def rollout_stats(samples):
     adv = np.array([s.advantage for s in samples], dtype=np.float64)
     vt = np.array([s.value_target for s in samples], dtype=np.float64)
     v = np.array([s.step.value for s in samples], dtype=np.float64)
+    lc = np.array([len(s.step.tokens) for s in samples], dtype=np.float64)
     ent = {h: [] for h in _HEADS}
-    launches = 0
     for s in samples:
-        launches += len(s.step.tokens)
         for h in _HEADS:
             ent[h].append(s.step.entropies.get(h, 0.0))
     ev = float(1.0 - np.var(vt - v) / np.var(vt)) if np.var(vt) > 0 else float("nan")
+    # corr(advantage, launch_count): does launching MORE co-move with advantage?
+    # adv here is PRE-normalization (ppo_update batch-norms its own copy), so adv_std
+    # and this correlation read the raw contrast. A strong +corr would say the
+    # learner is rewarded for over-launching (the scatter failure mode); ~0 says
+    # launch count is orthogonal to advantage. NaN-safe when either side is constant.
+    adv_launch_corr = (float(np.corrcoef(adv, lc)[0, 1])
+                       if adv.std() > 1e-12 and lc.std() > 1e-12 else float("nan"))
     return {
         "n": len(samples),
         "adv_mean": float(adv.mean()), "adv_absmean": float(np.abs(adv).mean()),
         "adv_std": float(adv.std()),
         "adv_frac_nonzero": float(np.mean(np.abs(adv) > 1e-6)),
+        "adv_launch_corr": adv_launch_corr,
         "vt_min": float(vt.min()), "vt_max": float(vt.max()), "vt_mean": float(vt.mean()),
         "value_ev": ev,
         "entropy_per_head": {h: float(np.mean(ent[h])) for h in _HEADS},
-        "launches_per_turn": launches / len(samples),
+        "launches_per_turn": float(lc.sum()) / len(samples),
     }

@@ -16,11 +16,22 @@ commitments per source) changes after every launch.
 """
 import math
 
-from .geometry import intercept_travel_turns, aim_angle
+from .geometry import intercept_travel_turns, aim_angle, PosCache
 
 from . import config
 
 N_AMOUNT_BUCKETS = config.N_AMOUNT_BUCKETS
+
+
+def capture_need_from_eta(gs, source, target, eta):
+    """capture_need given a precomputed arrival `eta` -- lets a caller that already
+    solved `intercept_travel_turns(max(1,int(source.ships)), source->target)` reuse
+    it instead of recomputing the identical solve. Bit-identical to capture_need's
+    body (same growth formula); `eta` is ignored for a friendly target."""
+    if target.owner == gs.player:
+        return 1
+    growth = target.production * eta if target.owner != -1 else 0
+    return max(1, int(math.ceil(target.ships + growth + 1)))
 
 
 def capture_need(gs, source, target):
@@ -38,8 +49,7 @@ def capture_need(gs, source, target):
         send_guess, source.x, source.y, target.id,
         gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
     )
-    growth = target.production * eta if target.owner != -1 else 0
-    return max(1, int(math.ceil(target.ships + growth + 1)))
+    return capture_need_from_eta(gs, source, target, eta)
 
 
 def resolve_amount(gs, source, target, bucket, available):
@@ -78,7 +88,7 @@ class TurnMasker:
         self.obs = obs
         self.committed = {}                       # planet_id -> ships committed
         self._aim_cache = {}                      # (src_id, tgt_id, send) -> angle|None
-        self._pos_cache = {}                      # (planet_id, phase) -> pos, turn-scoped (E3)
+        self._pos_cache = PosCache()              # turn-scoped predicted-position memo (E3)
         self.launches = []                        # ordered (src_id, tgt_id, send, angle, eta)
 
         self.planet_ids = obs.planet_ids
@@ -166,6 +176,45 @@ class TurnMasker:
         )
         self.launches.append((src.id, tgt.id, send, angle, eta))
         return send
+
+    def commit(self, source_row, target_row, bucket):
+        """Record an externally validated launch without running aim_angle.
+
+        Replay inversion already knows the logged move hit this source/target.
+        BC cache building can use this to advance per-turn commitments after it
+        maps the logged move into an amount bucket, avoiding the expensive live
+        policy `confirm()` path.
+        """
+        src = self._src(source_row)
+        tgt = self.gs.planet_by_id.get(self.planet_ids[target_row])
+        if src is None or tgt is None:
+            return 0
+        send = resolve_amount(self.gs, src, tgt, bucket, self.available(src))
+        if send <= 0:
+            return 0
+        self.committed[src.id] = self.committed.get(src.id, 0) + send
+        self.launches.append((src.id, tgt.id, send, None, None))
+        return send
+
+    def inbound_by_row(self):
+        """Raw ships committed *at* each target this turn, keyed by planet row.
+
+        Parallel to `committed` (which is per-source): aggregates this turn's
+        confirmed launches by target planet and maps them onto `planet_ids` rows.
+        Feeds the target head's in-turn inbound feature so a turn can reinforce
+        one target instead of redrawing it i.i.d. Returns list[float] length P_MAX."""
+        by_id = {}
+        for launch in self.launches:
+            tgt_id, send = launch[1], launch[2]
+            by_id[tgt_id] = by_id.get(tgt_id, 0) + send
+        out = [0.0] * config.P_MAX
+        if by_id:
+            for r, pid in enumerate(self.planet_ids):
+                if r >= config.P_MAX:
+                    break
+                if pid >= 0 and pid in by_id:
+                    out[r] = float(by_id[pid])
+        return out
 
     def any_source(self):
         return any(self.source_mask())

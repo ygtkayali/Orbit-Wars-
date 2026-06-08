@@ -18,7 +18,7 @@ from .geometry import intercept_travel_turns, fleet_speed
 
 from . import config
 from . import contract
-from .masks import capture_need
+from .masks import capture_need_from_eta
 
 # concentration horizon (turns) for "reachable friendly mass within k"
 CONCENTRATION_K = 15
@@ -34,7 +34,8 @@ def _polar(x, y):
     r = math.hypot(dx, dy)
     if r < 1e-9:
         return 0.0, 0.0, 0.0, 1.0
-    return r / config.CORNER_DIST, math.sin(math.atan2(dy, dx)), math.cos(math.atan2(dy, dx)), r
+    theta = math.atan2(dy, dx)
+    return r / config.CORNER_DIST, math.sin(theta), math.cos(theta), r
 
 
 def _eta_norm(eta):
@@ -181,7 +182,7 @@ def featurize(gs, view):
                 send_ref, src.x, src.y, tp.id,
                 gs.planet_by_id, gs.orbiting_planet_ids, gs.angular_velocity,
             )
-            need = capture_need(gs, src, tp)
+            need = capture_need_from_eta(gs, src, tp, eta)
             edges[sr, tr, EI["eta_norm"]] = _eta_norm(eta)
             edges[sr, tr, EI["capture_need_norm"]] = _ships_log(need)
             edges[sr, tr, EI["distance_norm"]] = math.hypot(src.x - tp.x, src.y - tp.y) / config.CORNER_DIST

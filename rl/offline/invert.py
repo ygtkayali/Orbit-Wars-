@@ -12,15 +12,15 @@ is expressive enough to imitate top play; low => top agents do things the schema
 can't express (intercepts / aim-at-empty-space) -> enrich the action space
 before BC.
 
-`first_hit_turn` already treats every non-target planet as an obstacle that
-aborts the flight, so looping it over candidate targets reproduces the engine's
-"first swept contact wins" rule: only the true first-hit planet returns a turn;
-targets behind it are blocked and return None.
+The inversion hot path simulates the launched fleet once and checks every planet
+on each swept segment. That preserves the "first swept contact wins" rule without
+re-running the same flight once per candidate target.
 """
 import math
 
 from .. import config
-from ..geometry import fleet_speed, first_hit_turn
+from .. import geometry
+from ..geometry import fleet_speed
 from ..masks import resolve_amount
 from ..state import GameState
 from . import phase
@@ -49,18 +49,42 @@ def first_hit_planet(gs, from_id, angle, ships, max_turns=None):
 
     phase_offset = -1 if gs.turn == 0 else 0
 
-    best_pid, best_turn = None, None
-    for pid in gs.planet_by_id:
-        if pid == from_id:
-            continue
-        ht = first_hit_turn(
-            src.x, src.y, src.radius, pid, gs.planet_by_id,
-            gs.orbiting_planet_ids, gs.angular_velocity, ships, angle, max_turns,
-            gs.comet_groups, gs.comet_planet_ids, phase_offset,
-        )
-        if ht is not None and (best_turn is None or ht < best_turn):
-            best_turn, best_pid = ht, pid
-    return best_pid
+    dx = math.cos(angle)
+    dy = math.sin(angle)
+    fx = src.x + dx * (src.radius + geometry.LAUNCH_CLEARANCE)
+    fy = src.y + dy * (src.radius + geometry.LAUNCH_CLEARANCE)
+    pos_cache = geometry.PosCache()
+    candidate_ids = list(gs.planet_by_id)
+
+    for turn in range(1, max_turns + 1):
+        ph_start = max(0, turn - 1 + phase_offset)
+        ph_end = max(0, turn + phase_offset)
+        old_fleet = (fx, fy)
+        fx += dx * speed
+        fy += dy * speed
+        new_fleet = (fx, fy)
+
+        for pid in candidate_ids:
+            planet = gs.planet_by_id[pid]
+            start = geometry._cached_pos(
+                pos_cache, pid, ph_start, gs.planet_by_id,
+                gs.orbiting_planet_ids, gs.angular_velocity,
+                gs.comet_groups, gs.comet_planet_ids)
+            end = geometry._cached_pos(
+                pos_cache, pid, ph_end, gs.planet_by_id,
+                gs.orbiting_planet_ids, gs.angular_velocity,
+                gs.comet_groups, gs.comet_planet_ids)
+            if start is None or end is None:
+                continue
+            if geometry.swept_circle_hit(
+                    old_fleet, new_fleet, start, end, planet.radius):
+                if pid == from_id:
+                    return None
+                return pid
+        if geometry.crosses_sun(
+                old_fleet[0], old_fleet[1], new_fleet[0], new_fleet[1]):
+            return None
+    return None
 
 
 def _covered_buckets(gs, src, tgt, ships, available):

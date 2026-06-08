@@ -24,7 +24,10 @@ import argparse
 import importlib.util
 import itertools
 import math
+import os
 import pathlib
+import tempfile
+import webbrowser
 
 import numpy as np
 import torch
@@ -32,7 +35,7 @@ import torch
 from . import config
 from . import policy as npol
 from .env import OrbitWarsEnv
-from .model import ActorCritic
+from .model import ActorCritic, _actor_flags
 from .opponents import scripted_opponent
 
 _NEW_AGENT_PATH = pathlib.Path(__file__).resolve().parent.parent / "new_agent.py"
@@ -114,9 +117,36 @@ def evaluate(learner, opponents, n_seeds, device="cpu",
     return out
 
 
+def _write_replay(env, out_path, width, height, no_open):
+    html = env.env.render(mode="html", width=width, height=height)
+    if out_path is None:
+        fd, out_path = tempfile.mkstemp(suffix=".html", prefix="orbit_wars_heldout_")
+        os.close(fd)
+    pathlib.Path(out_path).write_text(html)
+    print(f"replay -> {out_path}", flush=True)
+    if not no_open:
+        webbrowser.open(f"file://{os.path.abspath(out_path)}")
+
+
+def watch_one(learner, opponent, seed, learner_seat, device="cpu",
+              max_launches=config.K_MAX_LAUNCHES, out_path=None, no_open=False,
+              width=900, height=700):
+    """Run and render one exact held-out eval game."""
+    learner.eval()
+    make_opp = _opponent_factory(opponent)
+    env = OrbitWarsEnv(num_agents=2, controlled=(learner_seat,), horizon=None)
+    result = _play(env, learner, learner_seat, make_opp(), seed, device, max_launches)
+    turns = len(env.env.steps) - 1
+    rewards = [env.env.state[p].get("reward") for p in range(2)]
+    label = "WIN" if result == 1.0 else ("DRAW" if result == 0.5 else "LOSS")
+    print(f"[watch] seed={seed} opponent={opponent} learner_seat={learner_seat} "
+          f"{label} turns={turns} rewards={rewards}", flush=True)
+    _write_replay(env, out_path, width, height, no_open)
+
+
 def load_learner(path, device="cpu"):
     ckpt = torch.load(path, map_location=device)
-    model = ActorCritic(hidden=ckpt.get("hidden", 128)).to(device)
+    model = ActorCritic(**_actor_flags(ckpt)).to(device)
     model.load_state_dict(ckpt["model_state"])
     return model
 
@@ -131,6 +161,20 @@ def main():
     ap.add_argument("--seed-min", type=int, default=config.EVAL_SEED_MIN)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--max-launches", type=int, default=config.K_MAX_LAUNCHES)
+    ap.add_argument("--watch", action="store_true",
+                    help="After eval, render one exact held-out game as HTML")
+    ap.add_argument("--watch-opponent", default=None,
+                    help="Opponent to render; default: first --opponents entry")
+    ap.add_argument("--watch-seed", type=int, default=None,
+                    help="Seed to render; default: --seed-min")
+    ap.add_argument("--watch-seat", type=int, choices=(0, 1), default=0,
+                    help="Learner seat to render; paired eval also plays seat 1")
+    ap.add_argument("--watch-out", default=None,
+                    help="HTML output path for --watch; default: temp file")
+    ap.add_argument("--no-open", action="store_true",
+                    help="Write the HTML replay without opening a browser")
+    ap.add_argument("--width", type=int, default=900)
+    ap.add_argument("--height", type=int, default=700)
     args = ap.parse_args()
 
     opponents = [o for o in args.opponents.split(",") if o.strip()]
@@ -146,6 +190,13 @@ def main():
         print(f"[eval] {name:>10}: win_rate={st['win_rate']:.3f} "
               f"[{lo:.3f}, {hi:.3f}]  (W{st['wins']}/D{st['draws']}/L{st['losses']} "
               f"of {st['games']})", flush=True)
+
+    if args.watch or args.watch_out:
+        watch_one(learner, args.watch_opponent or opponents[0],
+                  args.watch_seed if args.watch_seed is not None else args.seed_min,
+                  args.watch_seat, device=args.device,
+                  max_launches=args.max_launches, out_path=args.watch_out,
+                  no_open=args.no_open, width=args.width, height=args.height)
 
 
 if __name__ == "__main__":

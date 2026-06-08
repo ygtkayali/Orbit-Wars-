@@ -40,12 +40,13 @@ Run:  python -m rl.train_league --ckpt rl/checkpoints/actor_critic_shaped.pt \
 import argparse
 import os
 import random
+import time
 
 import numpy as np
 import torch
 
 from . import config
-from .model import ActorCritic, load_potential
+from .model import ActorCritic, _actor_flags, load_potential
 from .opponents import OpponentPool, StaticCurriculum
 from .rollout import (collect_league, collect_league_parallel, rollout_stats,
                       shutdown_league_pool)
@@ -61,7 +62,7 @@ def load_full_actor_critic(path, device="cpu"):
     so the EV-gated shaped critic (encoder + value head) is preserved.
     """
     ckpt = torch.load(path, map_location=device)
-    model = ActorCritic(hidden=ckpt.get("hidden", 128)).to(device)
+    model = ActorCritic(**_actor_flags(ckpt)).to(device)
     model.load_state_dict(ckpt["model_state"])        # strict: actor + trained critic
     return model, ckpt
 
@@ -83,7 +84,8 @@ def _abort_watch(rstats, ev_post):
 def train_league(model, pool, iters, games_per_iter, horizon, potential, device,
                  lr, epochs, minibatch, clip, ent_coef, ent_coef_final, vf_coef,
                  target_kl, snapshot_every, anchor_cap, curriculum=None, seed=0,
-                 save="", save_every=0, workers=1, pwin_path=None):
+                 save="", save_every=0, workers=1, pwin_path=None,
+                 stop_bias_start=0.0, stop_bias_final=0.0):
     """Run `iters` league PPO iterations; return the per-iter history rows.
 
     `workers>1` collects each iter's games across a persistent spawn pool
@@ -98,6 +100,8 @@ def train_league(model, pool, iters, games_per_iter, horizon, potential, device,
           f"snapshot_every={snapshot_every} anchor_cap={anchor_cap} "
           f"ent_coef={ent_coef}->{ent_coef_final} target_kl={target_kl} lr={lr} "
           f"workers={workers}"
+          + (f" stop_bias={stop_bias_start}->{stop_bias_final}"
+             if (stop_bias_start or stop_bias_final) else "")
           + (f" curric={curriculum.tiers} target={curriculum.target}"
              f" up/down={curriculum.up}/{curriculum.down} gain={curriculum.gain}"
              f" floor={curriculum.strength_floor} d0={curriculum.difficulty:.2f}"
@@ -110,7 +114,8 @@ def train_league(model, pool, iters, games_per_iter, horizon, potential, device,
                 model, pool, opt, it, iters, games_per_iter, horizon, potential,
                 device, epochs, minibatch, clip, ent_coef, ent_coef_final, vf_coef,
                 target_kl, snapshot_every, anchor_cap, curriculum, seed, workers,
-                pwin_path))
+                pwin_path, stop_bias_start=stop_bias_start,
+                stop_bias_final=stop_bias_final))
             if save and save_every and (it + 1) % save_every == 0:
                 _save(model, history, save)
     finally:
@@ -124,29 +129,41 @@ def train_league(model, pool, iters, games_per_iter, horizon, potential, device,
 def _league_iter(model, pool, opt, it, iters, games_per_iter, horizon, potential,
                  device, epochs, minibatch, clip, ent_coef, ent_coef_final, vf_coef,
                  target_kl, snapshot_every, anchor_cap, curriculum, seed, workers,
-                 pwin_path):
+                 pwin_path, stop_bias_start=0.0, stop_bias_final=0.0):
     """One league iteration: collect -> ppo_update -> snapshot -> log; return row."""
     frac = it / max(1, iters - 1)
     ec = ent_coef + (ent_coef_final - ent_coef) * frac          # linear anneal
+    # STOP-head exploration bias, annealed start->final: breaks the frozen-stop
+    # dead-zone early (negative => launch more on OOD states), returns to the true
+    # policy as it anneals. Sampling-only (see policy.act); PPO ratio unaffected.
+    sb = stop_bias_start + (stop_bias_final - stop_bias_start) * frac
 
     if curriculum is not None:               # resolve current static tier weights
         pool.weights = curriculum.weights()
 
+    t_collect = time.time()
     if workers > 1:
         samples, diag = collect_league_parallel(
             model, pool, games_per_iter, horizon, seed=seed + it, device=device,
-            pwin_path=pwin_path, shaped=True, workers=workers)
+            pwin_path=pwin_path, shaped=True, workers=workers, stop_bias=sb)
     else:
         samples, diag = collect_league(
             model, pool, games_per_iter, horizon, seed=seed + it, device=device,
-            potential=potential, shaped=True)
+            potential=potential, shaped=True, stop_bias=sb)
+    collect_s = time.time() - t_collect
+    t_stats = time.time()
     rstats = rollout_stats(samples)
     ev_pre = rstats["value_ev"]
+    stats_s = time.time() - t_stats
 
+    t_update = time.time()
     metrics = ppo_update(model, samples, opt, device=device, epochs=epochs,
                          minibatch=minibatch, clip=clip, ent_coef=ec,
                          vf_coef=vf_coef, target_kl=target_kl, seed=seed + it)
+    update_s = time.time() - t_update
+    t_ev = time.time()
     ev_post = _value_ev_after(model, samples, device)
+    ev_s = time.time() - t_ev
 
     # Snapshot the learner into the anchor pool, then cap (keep most recent).
     if snapshot_every and (it + 1) % snapshot_every == 0:
@@ -168,11 +185,14 @@ def _league_iter(model, pool, opt, it, iters, games_per_iter, horizon, potential
             diff = curriculum.difficulty            # report the post-move difficulty
 
     flags = _abort_watch(rstats, ev_post)
-    row = {"iter": it, "ent_coef": ec, "samples": diag["samples"],
+    row = {"iter": it, "ent_coef": ec, "stop_bias": sb, "samples": diag["samples"],
            "played": diag["played_by_kind"], "win_rate": wr,
            "launches_per_turn": rstats["launches_per_turn"],
            "adv_std": rstats["adv_std"], "adv_frac_nonzero": rstats["adv_frac_nonzero"],
+           "adv_launch_corr": rstats["adv_launch_corr"],
            "ev_pre": ev_pre, "ev_post": ev_post, "anchors": len(pool.anchors),
+           "time_collect_s": collect_s, "time_stats_s": stats_s,
+           "time_update_s": update_s, "time_ev_s": ev_s,
            "difficulty": diff, "tier": tier, "strength": strength, "diff_move": move,
            "flags": flags, **metrics}
 
@@ -180,21 +200,34 @@ def _league_iter(model, pool, opt, it, iters, games_per_iter, horizon, potential
         v = wr.get(k, float("nan"))
         return "  -  " if np.isnan(v) else f"{v:.2f}"
     he = metrics["head_entropy"]
+    _alc = rstats["adv_launch_corr"]
     print(f"[league] it={it:03d} win[mir/anc/stat]={_wr('mirror')}/{_wr('anchor')}/"
           f"{_wr('static')} launch/turn={rstats['launches_per_turn']:.2f} "
+          f"adv_std={rstats['adv_std']:.3f} "
+          f"corr(adv,launch)={'  -  ' if np.isnan(_alc) else f'{_alc:+.2f}'} "
           f"ent/dec={metrics['entropy']:.3f} "
           f"[stop={he['stop']:.2f} src={he['src']:.2f} tgt={he['tgt']:.2f} amt={he['amt']:.2f}] "
           f"pol={metrics['policy_loss']:+.4f} val={metrics['value_loss']:.4f} "
           f"kl={metrics['approx_kl']:+.4f}{'*' if metrics['early_stop'] else ''} "
           f"EV={ev_pre:.2f}->{ev_post:.2f} anc={len(pool.anchors)}"
+          + (f" sb={sb:+.2f}" if (stop_bias_start or stop_bias_final) else "")
+          + f" time[c/u/ev]={collect_s:.1f}/{update_s:.1f}/{ev_s:.1f}s"
           + (f" diff={diff:.2f}(t{tier}@{strength:.2f})" if curriculum else "")
           + (f"  WARN:{','.join(flags)}" if flags else ""), flush=True)
+    print(f"[league-time] it={it:03d} collect={collect_s:.1f}s "
+          f"stats={stats_s:.1f}s update={update_s:.1f}s ev={ev_s:.1f}s "
+          f"total={collect_s + stats_s + update_s + ev_s:.1f}s",
+          flush=True)
     return row
 
 
 def _save(model, history, path):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     torch.save({"model_state": model.state_dict(), "hidden": model.hidden,
+                "source_edges": model.source_edges,
+                "planet_attn": model.planet_attn,
+                "planet_attn_heads": model.planet_attn_heads,
+                "target_inbound": model.target_inbound,
                 "history": history}, path)
     print(f"[league] saved -> {path} (iters={len(history)})", flush=True)
 
@@ -220,6 +253,13 @@ def main():
                          "is the bottleneck once contrast is restored.")
     ap.add_argument("--ent-coef-final", type=float, default=0.0,
                     help="anneal target for --ent-coef (0 => no entropy bonus throughout)")
+    ap.add_argument("--stop-bias", type=float, default=0.0,
+                    help="initial STOP-head exploration bias (sampling-only; negative "
+                         "=> launch more, to escape the frozen-stop dead-zone). Annealed "
+                         "to --stop-bias-final across iters. PPO ratio unaffected.")
+    ap.add_argument("--stop-bias-final", type=float, default=0.0,
+                    help="anneal target for --stop-bias (default 0 => return to the "
+                         "true policy by the final iter)")
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--target-kl", type=float, default=0.03)
     ap.add_argument("--w-mirror", type=float, default=0.3,
@@ -272,6 +312,10 @@ def main():
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[league] model <- {args.ckpt} hidden={model.hidden} params={n_params:,} "
           f"Phi_win={pwin_used} device={args.device}", flush=True)
+    print(f"[league] train_league source={__file__}", flush=True)
+    from . import geometry
+    print(f"[league] geomkernel={'on' if geometry.KERNEL is not None else 'off'} "
+          f"source={geometry.__file__}", flush=True)
 
     tiers = tuple(int(t) for t in args.static_tiers.split(",") if t.strip())
     curriculum = StaticCurriculum(
@@ -287,7 +331,8 @@ def main():
         args.lr, args.epochs, args.minibatch, args.clip, args.ent_coef,
         args.ent_coef_final, args.vf_coef, args.target_kl, args.snapshot_every,
         args.anchor_cap, curriculum=curriculum, seed=args.seed, save=args.save,
-        save_every=args.save_every, workers=args.workers, pwin_path=pwin_used)
+        save_every=args.save_every, workers=args.workers, pwin_path=pwin_used,
+        stop_bias_start=args.stop_bias, stop_bias_final=args.stop_bias_final)
 
 
 if __name__ == "__main__":

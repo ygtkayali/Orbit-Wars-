@@ -47,9 +47,10 @@ def _gather_threat_waves(planet, enemy_fleets, planet_by_id,
     return waves
 
 
-def threat_info(planet, enemy_fleets, planet_by_id,
-                orbiting_planet_ids=None, angular_velocity=0.0):
-    waves = _gather_threat_waves(planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+def threat_info_from_waves(planet, waves):
+    """threat_info given precomputed (sorted) enemy threat waves -- lets a caller
+    that already gathered the waves avoid recomputing them. Bit-identical to
+    threat_info's body."""
     if not waves:
         return 0.0, float("inf")
     garrison = float(planet.ships)
@@ -63,10 +64,14 @@ def threat_info(planet, enemy_fleets, planet_by_id,
     return 0.0, float("inf")
 
 
-def _required_garrison(planet, enemy_fleets, planet_by_id,
-                        orbiting_planet_ids=None, angular_velocity=0.0):
-    """Minimum ships needed NOW so the planet survives all incoming enemy waves."""
-    waves = _gather_threat_waves(planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity)
+def threat_info(planet, enemy_fleets, planet_by_id,
+                orbiting_planet_ids=None, angular_velocity=0.0):
+    return threat_info_from_waves(planet, _gather_threat_waves(
+        planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity))
+
+
+def required_garrison_from_waves(planet, waves):
+    """_required_garrison given precomputed enemy threat waves. Bit-identical."""
     if not waves:
         return 0.0
     required = 0.0
@@ -77,6 +82,13 @@ def _required_garrison(planet, enemy_fleets, planet_by_id,
         needed = max(0.0, cum_enemy - planet.production * eta + 1)
         required = max(required, needed)
     return required
+
+
+def _required_garrison(planet, enemy_fleets, planet_by_id,
+                        orbiting_planet_ids=None, angular_velocity=0.0):
+    """Minimum ships needed NOW so the planet survives all incoming enemy waves."""
+    return required_garrison_from_waves(planet, _gather_threat_waves(
+        planet, enemy_fleets, planet_by_id, orbiting_planet_ids, angular_velocity))
 
 
 def threat_level(planet, enemy_fleets, planet_by_id,
@@ -99,13 +111,20 @@ def anticipated_threat_gap(planet, enemy_fleets, my_fleets, planet_by_id,
         planet, enemy_fleets, planet_by_id,
         orbiting_planet_ids, angular_velocity,
     )
-    if not enemy_waves:
-        return 0, None
     friendly_waves = sorted(_inbound_waves(
         planet.id, my_fleets, planet_by_id,
         orbiting_planet_ids, angular_velocity,
     ))
+    return anticipated_threat_gap_from_waves(planet, enemy_waves, friendly_waves, horizon)
 
+
+def anticipated_threat_gap_from_waves(planet, enemy_waves, friendly_waves,
+                                      horizon=FUTURE_THREAT_HORIZON):
+    """anticipated_threat_gap given precomputed (sorted) enemy threat waves and
+    (sorted) friendly inbound waves -- bit-identical to the gathered-then-walked
+    body, so a caller holding the waves skips re-gathering them."""
+    if not enemy_waves:
+        return 0, None
     enemy_cum = 0
     friendly_cum = 0
     e_idx = f_idx = 0
@@ -137,23 +156,25 @@ def compute_exposure_pressure(planet, enemy_planets, planet_by_id,
     scaled so nearer + stronger enemies dominate.
     """
     total = 0.0
+    # planet's own position over the horizon is independent of which enemy we
+    # compare against -- compute it ONCE instead of per enemy (was the inner
+    # redundancy). Bit-identical: same orbit_position values, same order.
+    my_pos = [orbit_position(planet.id, planet_by_id,
+                             orbiting_planet_ids, angular_velocity, T)
+              for T in range(0, horizon + 1)]
     for ep in enemy_planets:
-        my_pos_now = orbit_position(planet.id, planet_by_id,
-                                    orbiting_planet_ids, angular_velocity, 0)
         ep_pos_now = orbit_position(ep.id, planet_by_id,
                                     orbiting_planet_ids, angular_velocity, 0)
-        dist_now = distance(my_pos_now[0], my_pos_now[1],
+        dist_now = distance(my_pos[0][0], my_pos[0][1],
                             ep_pos_now[0], ep_pos_now[1])
 
         min_dist = dist_now
         min_t = 0
         closing = False
         for T in range(1, horizon + 1):
-            my_pos = orbit_position(planet.id, planet_by_id,
-                                    orbiting_planet_ids, angular_velocity, T)
             ep_pos = orbit_position(ep.id, planet_by_id,
                                     orbiting_planet_ids, angular_velocity, T)
-            d = distance(my_pos[0], my_pos[1], ep_pos[0], ep_pos[1])
+            d = distance(my_pos[T][0], my_pos[T][1], ep_pos[0], ep_pos[1])
             if d < min_dist:
                 min_dist = d
                 min_t = T

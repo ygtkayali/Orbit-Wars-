@@ -1,22 +1,140 @@
 import math
 
-from .constants import *
+import numpy as np
 
-_MISS = object()
+from .constants import *
+from ._geomkernel import KERNEL, _DBL, _INT
+
+class PosCache:
+    """Turn-scoped predicted-position memo. Pass one (fresh per turn) to the
+    geometry probes; `_cached_pos(None, ...)` keeps the un-memoized behaviour.
+
+    Two levels of reuse, both *bit-identical* to `predicted_position`:
+
+    - per-planet orbital invariants (`orb_r`, `base_theta`) are derived ONCE
+      (the `hypot` + `atan2` that `orbit_position` otherwise repeats on every
+      call), since a planet's orbit radius and base angle are fixed within a turn;
+    - positions are memoized in a per-planet list indexed directly by integer
+      phase, so repeated probes (the aim search hammers the same planets at the
+      same phases) are an int-keyed list index, not a `(pid, phase)` tuple hash.
+
+    Bit-identity: `theta = base_theta + av*phase` reuses the exact `atan2` result
+    and the same `av*phase` product/order as `orbit_position`, and `orb_r` is the
+    same `hypot`; comet and non-orbiting planets fall through to the identical
+    `predict_comet_position` / static `(x, y)` paths. See
+    tests/test_pos_cache_equivalence.py.
+    """
+    __slots__ = ("pos", "inv", "_c")
+
+    def __init__(self):
+        self.pos = {}         # pid -> list[(x, y) | None], list[phase] = position
+        self.inv = {}         # pid -> (is_orbiting, x, y, orb_r, base_theta)
+        self._c = None        # cached native-kernel arrays (built once per turn)
+
+    def carrays(self, pbi, opi, av, cg, cpi):
+        """Per-turn planet arrays for the native first_hit_turn kernel.
+
+        Built once and reused across every probe in the turn. Orbital invariants
+        use the same math.hypot/atan2 (libm) the kernel and Python path use, and
+        comet rows are filled straight from predict_comet_position, so every value
+        fed to C is bit-identical (comet-first, matching predicted_position).
+        Returns (idx, n, px, py, pradius, is_orbiting, orb_r, base_theta,
+        is_comet, comet_len, comet_x, comet_y, max_phase).
+        """
+        if self._c is None:
+            ids = list(pbi)
+            n = len(ids)
+            idx = {pid: i for i, pid in enumerate(ids)}
+            px = np.empty(n, np.float64)
+            py = np.empty(n, np.float64)
+            pr = np.empty(n, np.float64)
+            iso = np.zeros(n, np.int32)
+            orb = np.zeros(n, np.float64)
+            bth = np.zeros(n, np.float64)
+            isc = np.zeros(n, np.int32)
+            clen = np.zeros(n, np.int32)
+            comet_rows = {}                       # row i -> [(x, y), ...] future positions
+            maxlen = 0
+            for i, pid in enumerate(ids):
+                p = pbi[pid]
+                px[i] = p.x
+                py[i] = p.y
+                pr[i] = p.radius
+                if cpi and pid in cpi:            # comet-first (predicted_position order)
+                    isc[i] = 1
+                    row = []
+                    ph = 0
+                    while True:                   # predict_comet_position -> None past path end
+                        pos = predict_comet_position(pid, cg, ph)
+                        if pos is None:
+                            break
+                        row.append(pos)
+                        ph += 1
+                    comet_rows[i] = row
+                    clen[i] = len(row)
+                    if len(row) > maxlen:
+                        maxlen = len(row)
+                elif pid in opi:
+                    iso[i] = 1
+                    ox, oy = p.x - SUN_X, p.y - SUN_Y
+                    orb[i] = math.hypot(ox, oy)
+                    bth[i] = math.atan2(oy, ox)
+            max_phase = max(1, maxlen)            # stride (>=1 so an empty array still indexes)
+            cx = np.zeros(n * max_phase, np.float64)
+            cy = np.zeros(n * max_phase, np.float64)
+            for i, row in comet_rows.items():
+                base = i * max_phase
+                for ph, (x, y) in enumerate(row):
+                    cx[base + ph] = x
+                    cy[base + ph] = y
+            self._c = (idx, n, px, py, pr, iso, orb, bth, isc, clen, cx, cy, max_phase)
+        return self._c
+
+    def _invariant(self, pid, pbi, opi):
+        rec = self.inv.get(pid)
+        if rec is None:
+            p = pbi[pid]
+            if pid in opi:
+                ox, oy = p.x - SUN_X, p.y - SUN_Y
+                rec = (True, p.x, p.y, math.hypot(ox, oy), math.atan2(oy, ox))
+            else:
+                rec = (False, p.x, p.y, 0.0, 0.0)
+            self.inv[pid] = rec
+        return rec
+
+    def position(self, pid, phase, pbi, opi, av, cg, cpi):
+        lst = self.pos.get(pid)
+        if lst is None:
+            lst = []
+            self.pos[pid] = lst
+        if phase < len(lst):
+            return lst[phase]
+        # Extend contiguously from the current fill point to `phase`. Probes walk
+        # phase upward, so this fills in order and every later lookup is an index.
+        if cpi is not None and pid in cpi:
+            while len(lst) <= phase:
+                lst.append(predict_comet_position(pid, cg, len(lst)))
+        else:
+            is_orb, x, y, orb_r, base_theta = self._invariant(pid, pbi, opi)
+            if is_orb:
+                while len(lst) <= phase:
+                    theta = base_theta + av * len(lst)
+                    lst.append((SUN_X + orb_r * math.cos(theta),
+                                SUN_Y + orb_r * math.sin(theta)))
+            else:
+                while len(lst) <= phase:
+                    lst.append((x, y))
+        return lst[phase]
 
 
 def _cached_pos(cache, pid, phase, pbi, opi, av, cg, cpi):
     """Turn-scoped memo for predicted_position: (pid, phase) fully determines a
-    planet's position within a turn. Returns identical values; cache=None disables
-    (used by the equivalence test). Forward-ref to predicted_position is fine --
-    resolved at call time."""
+    planet's position within a turn. Returns values bit-identical to
+    `predicted_position`; cache=None disables it (used by the equivalence test).
+    Forward-refs to predicted_position / PosCache are resolved at call time."""
     if cache is None:
         return predicted_position(pid, pbi, opi, av, phase, cg, cpi)
-    v = cache.get((pid, phase), _MISS)
-    if v is _MISS:
-        v = predicted_position(pid, pbi, opi, av, phase, cg, cpi)
-        cache[(pid, phase)] = v
-    return v
+    return cache.position(pid, phase, pbi, opi, av, cg, cpi)
 
 
 def distance(ax, ay, bx, by) -> float:
@@ -140,6 +258,27 @@ def first_hit_turn(from_x, from_y, source_radius, target_id, planet_by_id,
     # so planets are frozen during a turn-0 launch tick and lag the fleet's
     # flight-step count by one orbital tick for the whole flight; pass
     # phase_offset=-1 then so the swept-hit check matches the engine.
+    #
+    # Native fast path: the whole turn x obstacle inner loop runs in C,
+    # bit-identically (same libm; comet rows from predict_comet_position). Only
+    # the cache-less path (tests, default-None callers) uses the Python loop.
+    if KERNEL is not None and isinstance(pos_cache, PosCache):
+        (idx, n, px, py, pr, iso, orb, bth, isc, clen, cx, cy,
+         max_phase) = pos_cache.carrays(planet_by_id, orbiting_planet_ids,
+                                        angular_velocity, comet_groups, comet_planet_ids)
+        ti = idx.get(target_id)
+        if ti is not None:
+            r = KERNEL(from_x, from_y, source_radius, ti, n,
+                       px.ctypes.data_as(_DBL), py.ctypes.data_as(_DBL),
+                       pr.ctypes.data_as(_DBL), iso.ctypes.data_as(_INT),
+                       orb.ctypes.data_as(_DBL), bth.ctypes.data_as(_DBL),
+                       isc.ctypes.data_as(_INT), clen.ctypes.data_as(_INT),
+                       cx.ctypes.data_as(_DBL), cy.ctypes.data_as(_DBL), max_phase,
+                       angular_velocity, fleet_speed(num_ships), angle,
+                       max_turns, phase_offset,
+                       SUN_X, SUN_Y, SUN_RADIUS, LAUNCH_CLEARANCE)
+            return r if r > 0 else None
+
     target = planet_by_id[target_id]
     speed = fleet_speed(num_ships)
     dx = math.cos(angle)
