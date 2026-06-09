@@ -2,6 +2,15 @@
 *.py[cod]
 *.so
 
+# Local Atlas/Codex workflow state and docs
+.agents/
+.codex/
+.claude/
+AGENTS.md
+CLAUDE.md
+atlas.yaml
+docs/
+
 Replays
 Reports
 trace*.txt
