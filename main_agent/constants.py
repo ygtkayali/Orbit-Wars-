@@ -39,7 +39,8 @@ COOP_MIN_PRODUCTION = 3
 COOP_MAX_ETA = 15
 COOP_MIN_MEMBER_SEND = 10
 COOP_BUFFER_MULT     = 1.3
-COOP_SYNC_TOL        = 0  # early stage only: max turns a coop's member arrivals may span. Distant sources are loaded heavier (bigger fleets fly faster) to land within this window, else the coop is dropped. Mid/late use the staggered-capture model instead
+COOP_SYNC_TOL        = 0  # early stage only: max turns a coop's member arrivals may span. Distant sources are loaded heavier (bigger fleets fly faster) to land within this window, else the coop is dropped. Mid/late use the staggered-capture model instead. (A/B: =2 helps vs weak old_top but is neutral-to-negative vs held-out new_agent at n=50 — not shipped. Set via MAIN_AGENT_CONSTANT_OVERRIDES to enable situationally.)
+COOP_SYNC_ALL_STAGES = 0  # 0 = synchronized strikes only in early stage (legacy); 1 = prefer synchronized strikes in ALL stages with a staggered fallback (never drops a feasible capture). Requires COOP_SYNC_TOL > 0.
 LOCAL_STRIKE_FINISH_PLANETS = 4
 LOCAL_STRIKE_BIG_TARGET = 120
 
@@ -146,6 +147,7 @@ TUNING_BATCHES = {
         "COOP_MIN_MEMBER_SEND",
         "COOP_BUFFER_MULT",
         "COOP_SYNC_TOL",
+        "COOP_SYNC_ALL_STAGES",
     ),
     "posture_defense": (
         "FINISH_ADVANTAGE_SCORE",
@@ -233,16 +235,26 @@ TUNABLE_CONSTANTS = tuple(
 
 
 def _apply_env_overrides():
-    raw = os.environ.get("ORBIT_WARS_CONSTANT_OVERRIDES")
-    if not raw:
+    # ORBIT_WARS_CONSTANT_OVERRIDES is the shared var (also read by bundled
+    # snapshot agents like old_top_agent.py). MAIN_AGENT_CONSTANT_OVERRIDES is
+    # read ONLY here, so it can tune this agent in an A/B without leaking the
+    # override into a baseline opponent that shares the process env. The
+    # main-only var wins on key conflicts.
+    merged = {}
+    for var in ("ORBIT_WARS_CONSTANT_OVERRIDES", "MAIN_AGENT_CONSTANT_OVERRIDES"):
+        raw = os.environ.get(var)
+        if not raw:
+            continue
+        overrides = json.loads(raw)
+        if not isinstance(overrides, dict):
+            raise ValueError(f"{var} must be a JSON object")
+        merged.update(overrides)
+    if not merged:
         return
-    overrides = json.loads(raw)
-    if not isinstance(overrides, dict):
-        raise ValueError("ORBIT_WARS_CONSTANT_OVERRIDES must be a JSON object")
-    unknown = sorted(set(overrides) - set(TUNABLE_CONSTANTS))
+    unknown = sorted(set(merged) - set(TUNABLE_CONSTANTS))
     if unknown:
         raise ValueError(f"Unknown constant override(s): {', '.join(unknown)}")
-    globals().update(overrides)
+    globals().update(merged)
 
 
 _apply_env_overrides()

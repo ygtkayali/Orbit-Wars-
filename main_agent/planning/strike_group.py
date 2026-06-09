@@ -224,28 +224,33 @@ def local_strike_group(target, gs, view, committed,
             if total_available < needed:
                 continue
 
-            if stage == "early" and COOP_SYNC_TOL > 0:
-                # Early expansion punishes waves that trickle in and get repelled
-                # one at a time, so require a synchronized strike (load distant
-                # sources to keep pace) or drop the coop entirely. COOP_SYNC_TOL=0
-                # disables this and falls through to the staggered path everywhere.
+            # Synchronized strikes land member fleets in a shared [T, T+tol] window
+            # so same-tick same-owner arrivals SUM in combat, instead of trickling in
+            # and being ground down one wave at a time against a regenerating garrison.
+            # COOP_SYNC_ALL_STAGES extends this from early-only to every stage, with a
+            # staggered fallback so a feasible capture is never dropped just because it
+            # cannot synchronize.
+            sync_this_stage = COOP_SYNC_TOL > 0 and (COOP_SYNC_ALL_STAGES or stage == "early")
+            allocation = None
+            if sync_this_stage:
                 synced = _synchronized_allocation(group, math.ceil(needed), gs, target,
                                                   COOP_SYNC_TOL)
-                if synced is None:
+                if (synced is not None
+                        and _staggered_capture_ok(target, synced[0], gs, friendly_inbound,
+                                                  enemy_inbound, planned_support, enemy_awareness)):
+                    allocation = synced[0]
+                elif not COOP_SYNC_ALL_STAGES:
+                    # Legacy early-only behavior: drop the coop if it cannot synchronize.
                     continue
-                allocation = synced[0]
-                if not _staggered_capture_ok(target, allocation, gs, friendly_inbound,
-                                             enemy_inbound, planned_support, enemy_awareness):
-                    continue
-            else:
+            if allocation is None:
+                # Staggered path: the normal mid/late model, and the all-stages fallback.
                 # Grow the allocation until the staggered arrival sequence actually
-                # captures. For neutrals (regen=0) the first try at `needed` passes;
-                # for regenerating owned targets the group must field extra ships to
-                # also eat the production accrued between staggered waves, else drop.
+                # captures. For neutrals (regen=0) the first try at `needed` passes; for
+                # regenerating owned targets the group must field extra ships to also eat
+                # the production accrued between staggered waves, else drop.
                 regen = max(1, int(target.production)) if target.owner != -1 else 1
                 max_total = min(total_available,
                                 math.ceil(needed) + regen * COOP_MAX_ETA + COOP_MIN_MEMBER_SEND)
-                allocation = None
                 target_total = math.ceil(needed)
                 while target_total <= max_total:
                     cand = _greedy_allocate(group, target_total, gs, target)
