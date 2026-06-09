@@ -1,5 +1,6 @@
 **/__pycache__/
 *.py[cod]
+*.so
 
 Replays
 Reports
@@ -8,8 +9,12 @@ tools/tuning_results/*
 tools/tuning_data
 tools/tuning_proposals
 failed_ml_rl
+docs/.codex-note-search/
 rl/offline/cache/
+rl/offline/*.pt
+rl/checkpoints/
 orbit-wars-episodes-*
+orbit-wars-episode*
 
 # Kaggle port: staged upload dir + pulled run outputs (generated, not source)
 kaggle/build/
