@@ -1,0 +1,15 @@
+{
+  "id": "yigitkayali/arena-ppo",
+  "title": "Arena PPO",
+  "code_file": "kaggle_run.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": ["yigitkayali/orbitwars-arena-code"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

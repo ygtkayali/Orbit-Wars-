@@ -1,0 +1,18 @@
+{
+  "id": "yigitkayali/arena-featurize-train",
+  "title": "Arena Featurize+Train",
+  "code_file": "kaggle_run.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "yigitkayali/orbitwars-arena-code",
+    "yigitkayali/orbitwars-bc-shards"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
